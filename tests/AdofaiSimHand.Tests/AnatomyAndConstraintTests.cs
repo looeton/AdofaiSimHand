@@ -648,5 +648,147 @@ namespace AdofaiSimHand.Tests
             Assert.Equal(1, expNormal.Actions[0].TileIndex);
             Assert.Equal(2, expNormal.Actions[1].TileIndex);
         }
+
+        [Fact]
+        public void TwoKeyBudget_DownstreamForcedHandBurst_PreservesSecondKeySlotAndMonotonicity()
+        {
+            // Regression for 2-key greedy trap:
+            // StartingHand=Right, PracticeMaxTotalKeys=2, tiles at 0, 200, 500, 520 ms with Tiles 3..4 forced Right.
+            // Tile 2 (200ms, unlocked) MUST NOT greedily burn the 2nd key slot on Left E; reusing Right P yields
+            // a legal 2-key plan (P, P, =, P) matching the plan when Tile 2 is also forced Right (monotonicity).
+            var chart = MakeBurstMs(new double[] { 0, 200, 500, 520 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var budgetCfg = new KeyBudgetConfig { PracticeMaxTotalKeys = 2 };
+
+            var settingsUnlockedMiddle = new PlannerSettings
+            {
+                StartingHand = HandSide.Right,
+                MaxIndexBpm = 700.0,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 3, EndTileIndex = 4, ForceHand = HandSide.Right }
+                }
+            };
+            var planUnlockedMiddle = new Human16KPlanner().Plan(chart, layout, settingsUnlockedMiddle, null, budgetCfg);
+
+            Assert.True(planUnlockedMiddle.CanAutoExecute);
+            Assert.Empty(planUnlockedMiddle.Diagnostics);
+            Assert.Equal(2, planUnlockedMiddle.DistinctKeysUsedCount);
+            Assert.All(planUnlockedMiddle.Hits, h => Assert.True(h.IsExecutable));
+            Assert.Equal(
+                new[] { VirtualKeyCode.P, VirtualKeyCode.P, VirtualKeyCode.Equals, VirtualKeyCode.P },
+                planUnlockedMiddle.Hits.Select(h => h.PhysicalKey).ToArray());
+            Assert.Equal(HandSide.Right, planUnlockedMiddle.Hits[2].AssignedHand);
+            Assert.Equal(HandSide.Right, planUnlockedMiddle.Hits[3].AssignedHand);
+
+            // Monotonicity check: tightening Tile 2 with ForceHand=Right produces the exact same legal 2-key plan.
+            var settingsLockedMiddle = new PlannerSettings
+            {
+                StartingHand = HandSide.Right,
+                MaxIndexBpm = 700.0,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 2, EndTileIndex = 4, ForceHand = HandSide.Right }
+                }
+            };
+            var planLockedMiddle = new Human16KPlanner().Plan(chart, layout, settingsLockedMiddle, null, budgetCfg);
+
+            Assert.True(planLockedMiddle.CanAutoExecute);
+            Assert.Equal(2, planLockedMiddle.DistinctKeysUsedCount);
+            Assert.Equal(
+                planLockedMiddle.Hits.Select(h => h.PhysicalKey).ToArray(),
+                planUnlockedMiddle.Hits.Select(h => h.PhysicalKey).ToArray());
+        }
+
+        [Fact]
+        public void TwoKeyBudget_DownstreamForcedPhysicalKey_ReservesBudgetSlotInsteadOfGreedilyExhausting()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var budgetCfg = new KeyBudgetConfig { PracticeMaxTotalKeys = 2 };
+
+            // 1) Single downstream ForcePhysicalKey (Backslash on Tile 3): Tile 2 must reuse Right P instead of burning slot 2 on Left E.
+            var chartSingle = MakeBurstMs(new double[] { 0, 200, 500 });
+            var settingsSingle = new PlannerSettings
+            {
+                StartingHand = HandSide.Right,
+                MaxIndexBpm = 700.0,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 3, EndTileIndex = 3, ForcePhysicalKey = VirtualKeyCode.Backslash }
+                }
+            };
+            var planSingle = new Human16KPlanner().Plan(chartSingle, layout, settingsSingle, null, budgetCfg);
+
+            Assert.True(planSingle.CanAutoExecute);
+            Assert.Empty(planSingle.Diagnostics);
+            Assert.Equal(2, planSingle.DistinctKeysUsedCount);
+            Assert.Equal(
+                new[] { VirtualKeyCode.P, VirtualKeyCode.P, VirtualKeyCode.Backslash },
+                planSingle.Hits.Select(h => h.PhysicalKey).ToArray());
+
+            // 2) Two downstream ForcePhysicalKeys (Alpha1 on Tile 2, Backslash on Tile 3) fully occupy the 2-key budget:
+            // even unlocked Tile 1 must pick from the reserved forced keys (Backslash on Right) rather than spending a slot on P.
+            var chartDual = MakeBurstMs(new double[] { 0, 200, 400 });
+            var settingsDual = new PlannerSettings
+            {
+                StartingHand = HandSide.Right,
+                MaxIndexBpm = 700.0,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 2, EndTileIndex = 2, ForcePhysicalKey = VirtualKeyCode.Alpha1 },
+                    new TileOverrideRule { StartTileIndex = 3, EndTileIndex = 3, ForcePhysicalKey = VirtualKeyCode.Backslash }
+                }
+            };
+            var planDual = new Human16KPlanner().Plan(chartDual, layout, settingsDual, null, budgetCfg);
+
+            Assert.True(planDual.CanAutoExecute);
+            Assert.Empty(planDual.Diagnostics);
+            Assert.Equal(2, planDual.DistinctKeysUsedCount);
+            Assert.Equal(
+                new[] { VirtualKeyCode.Backslash, VirtualKeyCode.Alpha1, VirtualKeyCode.Backslash },
+                planDual.Hits.Select(h => h.PhysicalKey).ToArray());
+        }
+
+        [Fact]
+        public void TwoKeyBudget_DownstreamForcedHandWithMandatoryHoldOverlap_ReservesTwoKeysForLockedHand()
+        {
+            // Tile 3 is a MandatoryHold (500..1000ms) overlapping Tile 4 (550ms) inside a ForceHand=Right override.
+            // Without the hold, 50ms >= 37ms would need only 1 key; with the hold, Right needs 2 keys under 2-key budget.
+            var tiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.000, TileBpm = 300.0, BeatNumber = 0.13 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.200, TileBpm = 300.0, BeatNumber = 0.38 },
+                new TileEvent { TileIndex = 3, HitTime1xSec = 0.500, IsHold = true, HoldEndTime1xSec = 1.000, TileBpm = 300.0, BeatNumber = 0.63 },
+                new TileEvent { TileIndex = 4, HitTime1xSec = 0.550, TileBpm = 300.0, BeatNumber = 0.88 }
+            };
+            var chart = new ChartTimeline
+            {
+                ChartName = "TwoKeyHoldReserve",
+                BaseBpm = 300.0,
+                Tiles = tiles,
+                ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 300.0)
+            };
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var budgetCfg = new KeyBudgetConfig { PracticeMaxTotalKeys = 2 };
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Right,
+                MaxIndexBpm = 700.0,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 3, EndTileIndex = 4, ForceHand = HandSide.Right }
+                }
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.Normal }, budgetCfg);
+
+            Assert.True(plan.CanAutoExecute);
+            Assert.Empty(plan.Diagnostics);
+            Assert.Equal(2, plan.DistinctKeysUsedCount);
+            Assert.Equal(1.000, plan.Hits[2].ReleaseTimeSec, 4);
+            Assert.Equal(HandSide.Right, plan.Hits[2].AssignedHand);
+            Assert.Equal(HandSide.Right, plan.Hits[3].AssignedHand);
+            Assert.NotEqual(plan.Hits[2].PhysicalKey, plan.Hits[3].PhysicalKey);
+        }
     }
 }

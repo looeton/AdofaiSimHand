@@ -478,5 +478,143 @@ namespace AdofaiSimHand.Tests
             Assert.Equal(1, summary.UnknownGameJudgmentCount);
             Assert.Null(summary.GameJudgedAbsErrorP95Ms);
         }
+
+        [Fact]
+        public void CoachMatcher_CheckpointAfterLastPlayableNote_CountsZeroRemainingRecommendedHits()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var plan = new Human16KPlanner().Plan(MakeTimesMs(0, 100), layout, new PlannerSettings());
+
+            var matcher = new LiveCoachMatcher();
+            matcher.Reset(plan, layout, startTileIndex: 3);
+            matcher.ObserveTimelineClock(0.600);
+
+            Assert.Equal(0, matcher.RecommendedCoachStats.TotalEvents);
+            Assert.Equal(0, matcher.RealPlayerStats.MissedRecommendedCount);
+            Assert.Equal(0, matcher.RealPlayerStats.TotalEvents);
+
+            // Any key pressed after a post-end checkpoint must be treated as extra unmatched, never pre-checkpoint hits.
+            var extra = matcher.RecordRealPlayerFramePresses(new[] { plan.Hits[0].PhysicalKey, plan.Hits[1].PhysicalKey }, 0.610);
+            Assert.All(extra, fb => Assert.False(fb.Matched));
+            Assert.Equal(2, matcher.RealPlayerStats.ExtraUnmatchedCount);
+            Assert.Equal(0, matcher.RealPlayerStats.MatchedCount);
+        }
+
+        [Fact]
+        public void CoachMatcher_30HzRepeatedKeyBatch_PrefersDueExactHitOverFutureJump_AndPreservesEarlyAndRealignMatching()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var planner = new Human16KPlanner();
+
+            // 1) 30 Hz P@1ms / E@17ms / P@49ms across two frames:
+            //    Frame 1 (33.33ms) receives [E, P] -> must match [Tile 2, Tile 1], NOT jump P ahead to Tile 3!
+            //    Frame 2 (66.67ms) receives [P]    -> must match Tile 3!
+            var settings = new PlannerSettings();
+            settings.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 1, ForceHand = HandSide.Right });
+            settings.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 2, EndTileIndex = 2, ForceHand = HandSide.Left });
+            settings.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 3, EndTileIndex = 3, ForceHand = HandSide.Right });
+
+            var plan = planner.Plan(MakeTimesMs(1, 17, 49), layout, settings);
+            Assert.True(plan.CanAutoExecute);
+            Assert.Equal(new[] { VirtualKeyCode.P, VirtualKeyCode.E, VirtualKeyCode.P }, plan.Hits.Select(h => h.PhysicalKey).ToArray());
+
+            var matcher = new LiveCoachMatcher();
+            matcher.Reset(plan, layout);
+
+            matcher.ObserveTimelineClock(1.0 / 30.0);
+            var frame1 = matcher.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.E, VirtualKeyCode.P }, 1.0 / 30.0);
+            matcher.ObserveTimelineClock(2.0 / 30.0);
+            var frame2 = matcher.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.P }, 2.0 / 30.0);
+            matcher.ObserveTimelineClock(0.500);
+
+            Assert.Equal(new[] { 2, 1 }, frame1.Select(f => f.MatchedTileIndex).ToArray());
+            Assert.All(frame1, f => Assert.True(f.Matched && f.ExactKeyMatched));
+            Assert.Single(frame2);
+            Assert.True(frame2[0].Matched && frame2[0].ExactKeyMatched);
+            Assert.Equal(3, frame2[0].MatchedTileIndex);
+            Assert.Equal(3, matcher.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(0, matcher.RealPlayerStats.MissedRecommendedCount);
+            Assert.Equal(0, matcher.RealPlayerStats.ExtraUnmatchedCount);
+
+            // 2) Early multi-key chord press (no earlier due exact hit exists) still matches upcoming exact hits cleanly
+            var chordTiles = new[] { new TileEvent { TileIndex = 1, HitTime1xSec = 0.100, TileBpm = 200, TapsNeeded = 2 } };
+            var chordPlan = planner.Plan(
+                new ChartTimeline { BaseBpm = 200, Tiles = chordTiles, ChartFingerprint = ChartTimeline.ComputeFingerprint(chordTiles, 200) },
+                layout,
+                new PlannerSettings());
+            var earlyMatcher = new LiveCoachMatcher();
+            earlyMatcher.Reset(chordPlan, layout);
+            var earlyFbs = earlyMatcher.RecordRealPlayerFramePresses(
+                new[] { chordPlan.Hits[1].PhysicalKey, chordPlan.Hits[0].PhysicalKey },
+                0.065);
+            Assert.All(earlyFbs, fb => Assert.True(fb.Matched && fb.ExactKeyMatched && fb.MatchedTileIndex == 1));
+            Assert.Equal(2, earlyMatcher.RealPlayerStats.ExactKeyMatchedCount);
+
+            // 3) Multi-key frame after missing chord member E @ 0ms still realigns to due Tile 2 (E @ 100ms) + Tile 3 (P @ 110ms)
+            var realignTiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200, TapsNeeded = 2 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.100, TileBpm = 200, TapsNeeded = 1 },
+                new TileEvent { TileIndex = 3, HitTime1xSec = 0.110, TileBpm = 200, TapsNeeded = 1 }
+            };
+            var realignSettings = new PlannerSettings();
+            realignSettings.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 2, EndTileIndex = 2, ForceHand = HandSide.Left });
+            realignSettings.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 3, EndTileIndex = 3, ForceHand = HandSide.Right });
+            var realignPlan = planner.Plan(
+                new ChartTimeline { BaseBpm = 200, Tiles = realignTiles, ChartFingerprint = ChartTimeline.ComputeFingerprint(realignTiles, 200) },
+                layout,
+                realignSettings);
+            Assert.Equal(realignPlan.Hits[1].PhysicalKey, realignPlan.Hits[2].PhysicalKey);
+
+            var realignMatcher = new LiveCoachMatcher();
+            realignMatcher.Reset(realignPlan, layout);
+            realignMatcher.RecordRealPlayerPress(realignPlan.Hits[0].PhysicalKey, 0.0);
+            realignMatcher.ObserveTimelineClock(0.112);
+            var realignFbs = realignMatcher.RecordRealPlayerFramePresses(
+                new[] { realignPlan.Hits[2].PhysicalKey, realignPlan.Hits[3].PhysicalKey },
+                0.112);
+            realignMatcher.ObserveTimelineClock(0.500);
+            Assert.Equal(new[] { 2, 3 }, realignFbs.Select(f => f.MatchedTileIndex).ToArray());
+            Assert.All(realignFbs, f => Assert.True(f.Matched && f.ExactKeyMatched));
+            Assert.Equal(3, realignMatcher.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(1, realignMatcher.RealPlayerStats.MissedRecommendedCount);
+        }
+
+        [Fact]
+        public void CoachMatcher_MultiKeyExtraWrongKey_DoesNotStealFutureTile()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var plan = new Human16KPlanner().Plan(MakeTimesMs(0, 100), layout, new PlannerSettings());
+            Assert.Equal(VirtualKeyCode.E, plan.Hits[0].PhysicalKey);
+            Assert.Equal(VirtualKeyCode.P, plan.Hits[1].PhysicalKey);
+
+            var matcher = new LiveCoachMatcher();
+            matcher.Reset(plan, layout);
+
+            matcher.ObserveTimelineClock(0.0);
+            var frame0 = matcher.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.Alpha1, VirtualKeyCode.E }, 0.0);
+
+            matcher.ObserveTimelineClock(0.100);
+            var frame1 = matcher.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.P }, 0.100);
+            matcher.ObserveTimelineClock(0.500);
+
+            // Accidental Alpha1 at 0ms must be ExtraUnmatched instead of consuming future P @ 100ms
+            Assert.False(frame0[0].Matched);
+            Assert.Equal(-1, frame0[0].MatchedTileIndex);
+            Assert.True(frame0[1].Matched && frame0[1].ExactKeyMatched);
+            Assert.Equal(1, frame0[1].MatchedTileIndex);
+
+            // On-time P @ 100ms cleanly matches Tile 2
+            Assert.Single(frame1);
+            Assert.True(frame1[0].Matched && frame1[0].ExactKeyMatched);
+            Assert.Equal(2, frame1[0].MatchedTileIndex);
+            Assert.Equal(0.0, frame1[0].TimingOffsetMs, 3);
+
+            Assert.Equal(3, matcher.RealPlayerStats.TotalEvents);
+            Assert.Equal(2, matcher.RealPlayerStats.MatchedCount);
+            Assert.Equal(2, matcher.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(1, matcher.RealPlayerStats.ExtraUnmatchedCount);
+            Assert.Equal(0, matcher.RealPlayerStats.MissedRecommendedCount);
+        }
     }
 }

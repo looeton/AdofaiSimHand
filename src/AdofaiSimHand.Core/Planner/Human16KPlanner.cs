@@ -217,6 +217,14 @@ namespace AdofaiSimHand.Core.Planner
             public int TabubId;
         }
 
+        private sealed class KeyBudgetReservations
+        {
+            public HashSet<VirtualKeyCode> ForcedLeftKeys;
+            public HashSet<VirtualKeyCode> ForcedRightKeys;
+            public int MinRequiredLeft;
+            public int MinRequiredRight;
+        }
+
         private static FingeringPlan SolveJointly(
             ChartTimeline chart,
             ExpandedActionStream expanded,
@@ -231,6 +239,8 @@ namespace AdofaiSimHand.Core.Planner
             var hits = new List<PlannedHit>(expanded.Actions.Count);
             var diagnostics = new List<ConflictDiagnostic>();
             var usedDistinctKeys = new HashSet<VirtualKeyCode>();
+            int usedLeftKeys = 0;
+            int usedRightKeys = 0;
 
             // Active / recent key & actuator history for joint feasibility + hold-shortening adjustments
             var keyHistory = new Dictionary<VirtualKeyCode, List<ActiveOccupant>>();
@@ -241,6 +251,10 @@ namespace AdofaiSimHand.Core.Planner
             double maxHoldSec = settings.MaxHoldMs / 1000.0;
             double keyCooldownSec = settings.MinKeyResetCooldownMs / 1000.0;
             double actSwitchSec = settings.MinActuatorSwitchMs / 1000.0;
+
+            var reservations = ComputeKeyBudgetReservations(
+                tabubs, layout, budget, settings,
+                nomHoldSec, minHoldSec, maxHoldSec, keyCooldownSec, planningScale);
 
             var rng = settings.EnableHumanJitter ? new Random(settings.JitterSeed) : null;
             double lastNonChordPressSec = double.NegativeInfinity;
@@ -348,7 +362,10 @@ namespace AdofaiSimHand.Core.Planner
                             candidatePool,
                             layout,
                             budget,
+                            reservations,
                             usedDistinctKeys,
+                            usedLeftKeys,
+                            usedRightKeys,
                             usedSlotsThisChord,
                             usedActuatorsThisChord,
                             keyHistory,
@@ -369,7 +386,11 @@ namespace AdofaiSimHand.Core.Planner
 
                         if (found)
                         {
-                            usedDistinctKeys.Add(chosenSlot.PhysicalKey);
+                            if (usedDistinctKeys.Add(chosenSlot.PhysicalKey))
+                            {
+                                if (chosenSlot.Hand == HandSide.Left) usedLeftKeys++;
+                                else usedRightKeys++;
+                            }
                             usedSlotsThisChord.Add(chosenSlot.SlotIndex);
                             usedActuatorsThisChord.Add(chosenActuator);
                             if (chosenSlot.Hand == HandSide.Left) leftUsedInTabub++;
@@ -525,11 +546,201 @@ namespace AdofaiSimHand.Core.Planner
             };
         }
 
+        private static KeyBudgetReservations ComputeKeyBudgetReservations(
+            List<TabubSegment> tabubs,
+            Key16Layout layout,
+            EffectiveKeyBudget budget,
+            PlannerSettings settings,
+            double nomHoldSec,
+            double minHoldSec,
+            double maxHoldSec,
+            double keyCooldownSec,
+            double planningScale)
+        {
+            if (budget.TotalDistinctKeyLimit >= 16 || budget.TotalDistinctKeyLimit <= 0)
+                return null;
+            if (settings.TileOverrides == null || settings.TileOverrides.Count == 0)
+                return null;
+
+            var forcedLeftKeys = new HashSet<VirtualKeyCode>();
+            var forcedRightKeys = new HashSet<VirtualKeyCode>();
+            var leftForcedIntervals = new List<(double Start, double End)>();
+            var rightForcedIntervals = new List<(double Start, double End)>();
+            int minRequiredLeft = 0;
+            int minRequiredRight = 0;
+
+            for (int tIdx = 0; tIdx < tabubs.Count; tIdx++)
+            {
+                var tab = tabubs[tIdx];
+                if (tab.Groups.Count == 0) continue;
+
+                double nextTabubStartSec = double.PositiveInfinity;
+                int tabMemberCount = 0;
+                List<(double Start, double End)> lockedTabNoShortenIntervals = null;
+                if (tab.HandLockedByOverride && !settings.AllowHoldShorteningForFeasibility)
+                {
+                    for (int nt = tIdx + 1; nt < tabubs.Count; nt++)
+                    {
+                        if (tabubs[nt].Groups.Count > 0)
+                        {
+                            nextTabubStartSec = tabubs[nt].Groups[0].TimeSec;
+                            break;
+                        }
+                    }
+                    for (int gi = 0; gi < tab.Groups.Count; gi++)
+                        tabMemberCount += tab.Groups[gi].Members.Count;
+                    lockedTabNoShortenIntervals = new List<(double Start, double End)>(tabMemberCount);
+                }
+
+                int memberCursor = 0;
+                for (int gi = 0; gi < tab.Groups.Count; gi++)
+                {
+                    var grp = tab.Groups[gi];
+                    double pressSec = grp.TimeSec;
+
+                    for (int mi = 0; mi < grp.Members.Count; mi++)
+                    {
+                        var act = grp.Members[mi];
+                        var tileOv = FindTileOverride(settings, act.TileIndex);
+                        bool handLocked = tab.HandLockedByOverride || tileOv?.ForceHand != null;
+                        HandSide desiredHand = tileOv?.ForceHand ?? tab.AssignedHand;
+                        VirtualKeyCode? forcedKey = tileOv?.ForcePhysicalKey;
+
+                        double minBusyEndSec = act.IsMandatoryHold
+                            ? Math.Max(pressSec + minHoldSec, act.MandatoryHoldEnd1xSec / planningScale) + keyCooldownSec
+                            : pressSec + minHoldSec + keyCooldownSec;
+
+                        if (forcedKey.HasValue)
+                        {
+                            var forcedSlot = layout.FindSlotByPhysicalKey(forcedKey.Value);
+                            if (forcedSlot != null
+                                && budget.IsSlotAllowed(forcedSlot.SlotIndex)
+                                && (!handLocked || forcedSlot.Hand == desiredHand))
+                            {
+                                if (forcedSlot.Hand == HandSide.Left)
+                                {
+                                    forcedLeftKeys.Add(forcedSlot.PhysicalKey);
+                                    leftForcedIntervals.Add((pressSec, minBusyEndSec));
+                                }
+                                else
+                                {
+                                    forcedRightKeys.Add(forcedSlot.PhysicalKey);
+                                    rightForcedIntervals.Add((pressSec, minBusyEndSec));
+                                }
+
+                                if (lockedTabNoShortenIntervals != null && forcedSlot.Hand == tab.AssignedHand)
+                                {
+                                    double plannedRel = ComputeInitialReleaseTimeSec(
+                                        act, pressSec, nextTabubStartSec, memberCursor, tabMemberCount,
+                                        settings, nomHoldSec, minHoldSec, maxHoldSec, planningScale);
+                                    lockedTabNoShortenIntervals.Add((pressSec, plannedRel + keyCooldownSec));
+                                }
+                            }
+                            memberCursor++;
+                            continue;
+                        }
+
+                        if (handLocked)
+                        {
+                            if (desiredHand == HandSide.Left)
+                                leftForcedIntervals.Add((pressSec, minBusyEndSec));
+                            else
+                                rightForcedIntervals.Add((pressSec, minBusyEndSec));
+
+                            if (lockedTabNoShortenIntervals != null && desiredHand == tab.AssignedHand)
+                            {
+                                double plannedRel = ComputeInitialReleaseTimeSec(
+                                    act, pressSec, nextTabubStartSec, memberCursor, tabMemberCount,
+                                    settings, nomHoldSec, minHoldSec, maxHoldSec, planningScale);
+                                lockedTabNoShortenIntervals.Add((pressSec, plannedRel + keyCooldownSec));
+                            }
+                        }
+
+                        memberCursor++;
+                    }
+                }
+
+                if (lockedTabNoShortenIntervals != null && lockedTabNoShortenIntervals.Count > 0)
+                {
+                    int tabOverlap = ComputeMaxOverlappingIntervals(lockedTabNoShortenIntervals);
+                    if (tab.AssignedHand == HandSide.Left)
+                        minRequiredLeft = Math.Max(minRequiredLeft, tabOverlap);
+                    else
+                        minRequiredRight = Math.Max(minRequiredRight, tabOverlap);
+                }
+            }
+
+            minRequiredLeft = Math.Max(minRequiredLeft, Math.Max(forcedLeftKeys.Count, ComputeMaxOverlappingIntervals(leftForcedIntervals)));
+            minRequiredRight = Math.Max(minRequiredRight, Math.Max(forcedRightKeys.Count, ComputeMaxOverlappingIntervals(rightForcedIntervals)));
+
+            if (minRequiredLeft == 0 && minRequiredRight == 0)
+                return null;
+
+            // Ensure reservations are jointly satisfiable within both total budget and per-hand allowed keys.
+            var allowedLeftKeys = new HashSet<VirtualKeyCode>();
+            var allowedRightKeys = new HashSet<VirtualKeyCode>();
+            foreach (int slotIdx in budget.AllowedSlotIndices)
+            {
+                if (slotIdx < 0 || slotIdx >= layout.Slots.Length) continue;
+                var s = layout.Slots[slotIdx];
+                if (s.Hand == HandSide.Left) allowedLeftKeys.Add(s.PhysicalKey);
+                else allowedRightKeys.Add(s.PhysicalKey);
+            }
+
+            if (minRequiredLeft > allowedLeftKeys.Count
+                || minRequiredRight > allowedRightKeys.Count
+                || minRequiredLeft + minRequiredRight > budget.TotalDistinctKeyLimit)
+            {
+                return null;
+            }
+
+            return new KeyBudgetReservations
+            {
+                ForcedLeftKeys = forcedLeftKeys,
+                ForcedRightKeys = forcedRightKeys,
+                MinRequiredLeft = minRequiredLeft,
+                MinRequiredRight = minRequiredRight
+            };
+        }
+
+        private static int ComputeMaxOverlappingIntervals(List<(double Start, double End)> intervals)
+        {
+            if (intervals == null || intervals.Count == 0)
+                return 0;
+
+            var events = new List<(double Time, int Delta)>(intervals.Count * 2);
+            for (int i = 0; i < intervals.Count; i++)
+            {
+                double start = intervals[i].Start;
+                double end = Math.Max(start + 1e-9, intervals[i].End - 1e-6);
+                events.Add((start, 1));
+                events.Add((end, -1));
+            }
+
+            events.Sort((a, b) =>
+            {
+                int cmp = a.Time.CompareTo(b.Time);
+                return cmp != 0 ? cmp : a.Delta.CompareTo(b.Delta); // -1 (end) strictly before +1 (start) at equal timestamp
+            });
+
+            int current = 0;
+            int maxOverlap = 0;
+            for (int i = 0; i < events.Count; i++)
+            {
+                current += events[i].Delta;
+                if (current > maxOverlap) maxOverlap = current;
+            }
+            return maxOverlap;
+        }
+
         private static bool TrySelectFeasibleCandidate(
             List<(Key16Slot Slot, bool IsPreferredHand, bool IsPreferredSlot)> candidates,
             Key16Layout layout,
             EffectiveKeyBudget budget,
+            KeyBudgetReservations reservations,
             HashSet<VirtualKeyCode> usedDistinctKeys,
+            int usedLeftKeys,
+            int usedRightKeys,
             HashSet<int> usedSlotsThisChord,
             HashSet<ActuatorId> usedActuatorsThisChord,
             Dictionary<VirtualKeyCode, List<ActiveOccupant>> keyHistory,
@@ -577,9 +788,38 @@ namespace AdofaiSimHand.Core.Planner
                             continue;
                     }
 
-                    // Global total distinct key conservation check (no forced 2+2!)
-                    if (!usedDistinctKeys.Contains(slot.PhysicalKey) && usedDistinctKeys.Count >= budget.TotalDistinctKeyLimit)
-                        continue;
+                    // Global total distinct key conservation check (no forced 2+2!) + downstream forced-override reservation check
+                    if (!usedDistinctKeys.Contains(slot.PhysicalKey))
+                    {
+                        if (usedDistinctKeys.Count >= budget.TotalDistinctKeyLimit)
+                            continue;
+
+                        if (reservations != null)
+                        {
+                            int remSlotsAfter = budget.TotalDistinctKeyLimit - (usedDistinctKeys.Count + 1);
+                            int unusedForcedLeftAfter = 0;
+                            foreach (var fk in reservations.ForcedLeftKeys)
+                            {
+                                if (fk != slot.PhysicalKey && !usedDistinctKeys.Contains(fk))
+                                    unusedForcedLeftAfter++;
+                            }
+                            int unusedForcedRightAfter = 0;
+                            foreach (var fk in reservations.ForcedRightKeys)
+                            {
+                                if (fk != slot.PhysicalKey && !usedDistinctKeys.Contains(fk))
+                                    unusedForcedRightAfter++;
+                            }
+
+                            int usedLeftAfter = usedLeftKeys + (slot.Hand == HandSide.Left ? 1 : 0);
+                            int usedRightAfter = usedRightKeys + (slot.Hand == HandSide.Right ? 1 : 0);
+                            int extraLeftNeeded = Math.Max(0, reservations.MinRequiredLeft - (usedLeftAfter + unusedForcedLeftAfter));
+                            int extraRightNeeded = Math.Max(0, reservations.MinRequiredRight - (usedRightAfter + unusedForcedRightAfter));
+                            int stillNeededReservedAfter = unusedForcedLeftAfter + unusedForcedRightAfter + extraLeftNeeded + extraRightNeeded;
+
+                            if (remSlotsAfter < stillNeededReservedAfter)
+                                continue;
+                        }
+                    }
 
                     // Check physical key cooldown feasibility across all active occupants of this physical key
                     if (!CheckKeyFeasible(keyHistory, slot.PhysicalKey, pressTimeSec, keyCooldownSec, minHoldSec, permitShortening, out List<ActiveOccupant> keyShortenTargets))

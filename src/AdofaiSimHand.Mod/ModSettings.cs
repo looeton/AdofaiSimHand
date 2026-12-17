@@ -192,17 +192,29 @@ namespace AdofaiSimHand.Mod
 
         public void Save(string modDir)
         {
+            string tmp = null;
             try
             {
                 Directory.CreateDirectory(modDir);
                 string path = Path.Combine(modDir, "settings.json");
-                string tmp = path + ".tmp";
+                tmp = path + ".tmp";
                 File.WriteAllText(tmp, JsonConvert.SerializeObject(this, Formatting.Indented));
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                if (File.Exists(path))
+                {
+                    File.Replace(tmp, path, path + ".bak");
+                }
+                else
+                {
+                    File.Move(tmp, path);
+                }
             }
             catch (Exception ex)
             {
+                try
+                {
+                    if (!string.IsNullOrEmpty(tmp) && File.Exists(tmp)) File.Delete(tmp);
+                }
+                catch { }
                 Main.LogWarning("Failed to save settings: " + ex.Message);
             }
         }
@@ -261,19 +273,31 @@ namespace AdofaiSimHand.Mod
                 errorMessage = "谱面指纹为空，无法保存覆写。";
                 return false;
             }
+            string tmp = null;
             try
             {
                 string dir = Path.Combine(modDir, "Overrides");
                 Directory.CreateDirectory(dir);
                 string path = Path.Combine(dir, chartFingerprint + ".json");
-                string tmp = path + ".tmp";
+                tmp = path + ".tmp";
                 File.WriteAllText(tmp, JsonConvert.SerializeObject(rules ?? new List<TileOverrideRule>(), Formatting.Indented));
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                if (File.Exists(path))
+                {
+                    File.Replace(tmp, path, path + ".bak");
+                }
+                else
+                {
+                    File.Move(tmp, path);
+                }
                 return true;
             }
             catch (Exception ex)
             {
+                try
+                {
+                    if (!string.IsNullOrEmpty(tmp) && File.Exists(tmp)) File.Delete(tmp);
+                }
+                catch { }
                 errorMessage = ex.Message;
                 Main.LogWarning("Failed to save chart overrides: " + ex.Message);
                 return false;

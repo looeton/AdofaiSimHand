@@ -276,6 +276,7 @@ namespace AdofaiSimHand.Core.Planner
                 }
 
                 var chunks = ChooseBestBurstSplit(tab.Groups, maxCap, settings.EnableBeatAccentSplitting);
+                string burstSplitLabel = chunks.Count > 1 ? FormatBurstSplitLabel(chunks) : null;
                 HandSide h = startHand;
                 for (int c = 0; c < chunks.Count; c++)
                 {
@@ -289,7 +290,7 @@ namespace AdofaiSimHand.Core.Planner
                         ActiveOverride = tab.ActiveOverride,
                         SegmentationReason = chunks.Count == 1
                             ? tab.SegmentationReason
-                            : $"{tab.SegmentationReason} | BurstSplit({string.Join("+", GetChunkSizes(chunks))})[{c + 1}/{chunks.Count}]"
+                            : $"{tab.SegmentationReason} | {burstSplitLabel}[{c + 1}/{chunks.Count}]"
                     };
                     sub.Groups.AddRange(chunks[c]);
                     splitTabubs.Add(sub);
@@ -671,6 +672,24 @@ namespace AdofaiSimHand.Core.Planner
             int sum = 0;
             for (int i = 0; i < groups.Count; i++) sum += groups[i].Members.Count;
             return sum;
+        }
+
+        private static string FormatBurstSplitLabel(List<List<ChronologicalGroup>> chunks)
+        {
+            if (chunks.Count <= 8)
+                return $"BurstSplit({string.Join("+", GetChunkSizes(chunks))})";
+
+            int minSz = int.MaxValue;
+            int maxSz = 0;
+            for (int i = 0; i < chunks.Count; i++)
+            {
+                int sz = chunks[i].Count;
+                if (sz < minSz) minSz = sz;
+                if (sz > maxSz) maxSz = sz;
+            }
+            return minSz == maxSz
+                ? $"BurstSplit({chunks.Count}segs,x{minSz})"
+                : $"BurstSplit({chunks.Count}segs,{minSz}..{maxSz})";
         }
 
         private static List<int> GetChunkSizes(List<List<ChronologicalGroup>> chunks)

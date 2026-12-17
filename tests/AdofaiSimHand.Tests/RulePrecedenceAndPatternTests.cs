@@ -213,5 +213,92 @@ namespace AdofaiSimHand.Tests
             for (int i = 1; i < 20; i++)
                 Assert.NotEqual(plan.Hits[i - 1].AssignedHand, plan.Hits[i].AssignedHand);
         }
+
+        [Fact]
+        public void TwoThousandNoteAccentedBurst_3000Bpm_UsesCompactBurstSplitReasonWithoutAllocationExplosion()
+        {
+            // Regression for O(N^2) BurstSplit("1+1+1+...") string allocation explosion on long accented bursts.
+            const int n = 2000;
+            var tiles = new TileEvent[n];
+            for (int i = 0; i < n; i++)
+            {
+                tiles[i] = new TileEvent
+                {
+                    TileIndex = i + 1,
+                    HitTime1xSec = i * 0.020, // 3000 BPM = 20ms/hit
+                    TileBpm = 3000.0,
+                    BeatNumber = i * 1.0 // every hit is an integer beat accent
+                };
+            }
+            var chart = new ChartTimeline
+            {
+                ChartName = "AccentedBurst2000",
+                BaseBpm = 3000.0,
+                Tiles = tiles,
+                ChartFingerprint = "AB2000"
+            };
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MaxIndexBpm = 700.0,
+                EnableBeatAccentSplitting = true
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+
+            Assert.True(plan.CanAutoExecute);
+            Assert.Equal(n, plan.Hits.Count);
+            long totalReasonChars = plan.Hits.Sum(h => (long)h.SelectionReason.Length);
+            Assert.True(totalReasonChars < 200_000, $"Expected compact SelectionReason total length < 200000, got {totalReasonChars}");
+            Assert.All(plan.Hits, h =>
+            {
+                Assert.Contains("BurstSplit(2000segs,x1)", h.SelectionReason);
+                Assert.True(h.SelectionReason.Length < 120);
+            });
+
+            // Verify >8 unequal segments uses compact min..max summary
+            var varTiles = new TileEvent[21];
+            for (int i = 0; i < varTiles.Length; i++)
+            {
+                bool isAccent = (i % 2 == 0) && (i <= 18);
+                varTiles[i] = new TileEvent
+                {
+                    TileIndex = i + 1,
+                    HitTime1xSec = i * 0.020,
+                    TileBpm = 3000.0,
+                    BeatNumber = isAccent ? (i / 2) : (i / 2) + 0.37
+                };
+            }
+            var varChart = new ChartTimeline
+            {
+                ChartName = "VarBurst21",
+                BaseBpm = 3000.0,
+                Tiles = varTiles,
+                ChartFingerprint = "VB21"
+            };
+            var varPlan = new Human16KPlanner().Plan(varChart, layout, settings);
+            Assert.True(varPlan.CanAutoExecute);
+            Assert.All(varPlan.Hits, h => Assert.Contains("BurstSplit(10segs,2..3)", h.SelectionReason));
+
+            // Verify <=8 segments preserves readable explicit BurstSplit(8+8) format
+            var smallTiles = Enumerable.Range(0, 16).Select(i => new TileEvent
+            {
+                TileIndex = i + 1,
+                HitTime1xSec = i * 0.020,
+                TileBpm = 300.0,
+                BeatNumber = i * 0.25 + 0.13
+            }).ToArray();
+            var smallChart = new ChartTimeline
+            {
+                ChartName = "SmallBurst16",
+                BaseBpm = 300.0,
+                Tiles = smallTiles,
+                ChartFingerprint = "SB16"
+            };
+            var smallPlan = new Human16KPlanner().Plan(smallChart, layout, settings);
+            Assert.True(smallPlan.CanAutoExecute);
+            Assert.All(smallPlan.Hits, h => Assert.Contains("BurstSplit(8+8)", h.SelectionReason));
+        }
     }
 }

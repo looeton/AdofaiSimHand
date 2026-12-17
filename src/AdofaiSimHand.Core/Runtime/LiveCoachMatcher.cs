@@ -54,6 +54,9 @@ namespace AdofaiSimHand.Core.Runtime
         private double _lastPressTimeSec = double.NaN;
         private readonly List<int> _tentativelySkippedAtLastTime = new List<int>();
 
+        private const double DueToleranceSec = 1e-8;
+        private const double BatchWrongKeyFutureToleranceSec = 0.025;
+
         public double MatchWindowMs { get; set; } = 120.0;
         public int RealignLookaheadHits { get; set; } = 6;
 
@@ -66,7 +69,7 @@ namespace AdofaiSimHand.Core.Runtime
             _plan = plan;
             _layout = layout;
             _matchedHits = plan != null ? new bool[plan.Hits.Count] : Array.Empty<bool>();
-            _scanCursor = 0;
+            _scanCursor = plan != null ? plan.Hits.Count : 0;
             if (plan != null)
             {
                 for (int i = 0; i < plan.Hits.Count; i++)
@@ -171,14 +174,14 @@ namespace AdofaiSimHand.Core.Runtime
             for (int k = 0; k < nKeys; k++) assignedHitForKey[k] = -1;
             var claimedHits = new HashSet<int>();
 
-            // Pass 1: Assign exact-key matches inside the window (preferring closest timestamp per pressed key, then earliest hit).
-            // Process pressed keys in ascending order of their best exact hit index so multi-key frames align chronologically.
-            var exactProposals = new List<(int KeyIdx, int HitIdx, double AbsErrMs)>(nKeys);
+            // Pass 1: Assign exact-key matches inside the window, strongly preferring already-due hits
+            // over jumping ahead to future hits (e.g. 30 Hz repeated-key frames like P@1ms, E@17ms, P@49ms).
+            var exactProposals = new List<(int KeyIdx, int HitIdx, double Score)>(nKeys);
             for (int k = 0; k < nKeys; k++)
             {
                 var vk = pressedKeys[k];
                 int bestExact = -1;
-                double bestErrMs = double.PositiveInfinity;
+                double bestScore = double.PositiveInfinity;
                 for (int i = _scanCursor; i < limit; i++)
                 {
                     if (_matchedHits[i]) continue;
@@ -186,24 +189,27 @@ namespace AdofaiSimHand.Core.Runtime
                     if (h.PhysicalKey != vk) continue;
                     double absErrSec = Math.Abs(pressTimeSec - h.PressTimeSec);
                     if (absErrSec > windowSec) continue;
-                    double errMs = absErrSec * 1000.0;
-                    if (errMs < bestErrMs - 1e-6)
+                    double score = ScoreBatchExactCandidate(i, pressTimeSec);
+                    if (score < bestScore - 1e-6)
                     {
-                        bestErrMs = errMs;
+                        bestScore = score;
                         bestExact = i;
                     }
                 }
                 if (bestExact >= 0)
-                    exactProposals.Add((k, bestExact, bestErrMs));
+                    exactProposals.Add((k, bestExact, bestScore));
             }
 
             exactProposals.Sort((a, b) =>
             {
-                int cmp = a.AbsErrMs.CompareTo(b.AbsErrMs);
+                int cmp = a.Score.CompareTo(b.Score);
                 if (cmp != 0) return cmp;
-                return a.HitIdx.CompareTo(b.HitIdx);
+                cmp = a.HitIdx.CompareTo(b.HitIdx);
+                if (cmp != 0) return cmp;
+                return a.KeyIdx.CompareTo(b.KeyIdx);
             });
 
+            var claimedChordGroups = new HashSet<int>();
             foreach (var prop in exactProposals)
             {
                 if (assignedHitForKey[prop.KeyIdx] >= 0) continue;
@@ -213,16 +219,18 @@ namespace AdofaiSimHand.Core.Runtime
                     // Find next unclaimed exact hit for duplicate key in same frame
                     var vk = pressedKeys[prop.KeyIdx];
                     int alt = -1;
-                    double altErr = double.PositiveInfinity;
+                    double altScore = double.PositiveInfinity;
                     for (int i = _scanCursor; i < limit; i++)
                     {
                         if (_matchedHits[i] || claimedHits.Contains(i)) continue;
                         var h = _plan.Hits[i];
                         if (h.PhysicalKey != vk) continue;
                         double errSec = Math.Abs(pressTimeSec - h.PressTimeSec);
-                        if (errSec <= windowSec && errSec * 1000.0 < altErr - 1e-6)
+                        if (errSec > windowSec) continue;
+                        double score = ScoreBatchExactCandidate(i, pressTimeSec);
+                        if (score < altScore - 1e-6)
                         {
-                            altErr = errSec * 1000.0;
+                            altScore = score;
                             alt = i;
                         }
                     }
@@ -231,9 +239,12 @@ namespace AdofaiSimHand.Core.Runtime
                     target = alt;
                 }
                 assignedHitForKey[prop.KeyIdx] = target;
+                claimedChordGroups.Add(_plan.Hits[target].ChordGroupId);
             }
 
-            // Pass 2: Match any remaining (wrong-key) presses in this frame against remaining unclaimed hits in window.
+            // Pass 2: Match any remaining (wrong-key) presses in this frame against remaining unclaimed hits
+            // that are already due or very near pressTimeSec (or share a chord group claimed in Pass 1),
+            // preventing an accidental extra key from stealing a future tile.
             for (int k = 0; k < nKeys; k++)
             {
                 if (assignedHitForKey[k] >= 0) continue;
@@ -246,6 +257,9 @@ namespace AdofaiSimHand.Core.Runtime
                 {
                     if (_matchedHits[i] || claimedHits.Contains(i)) continue;
                     var h = _plan.Hits[i];
+                    if (h.PressTimeSec > pressTimeSec + BatchWrongKeyFutureToleranceSec &&
+                        !claimedChordGroups.Contains(h.ChordGroupId))
+                        continue;
                     double absErrSec = Math.Abs(pressTimeSec - h.PressTimeSec);
                     if (absErrSec > windowSec) continue;
 
@@ -385,6 +399,20 @@ namespace AdofaiSimHand.Core.Runtime
             double bestScore = double.PositiveInfinity;
             int limit = Math.Min(_plan.Hits.Count, _scanCursor + Math.Max(1, RealignLookaheadHits));
 
+            bool hasDueExact = false;
+            for (int i = _scanCursor; i < limit; i++)
+            {
+                if (_matchedHits[i]) continue;
+                var h = _plan.Hits[i];
+                if (h.PhysicalKey == pressedKey &&
+                    h.PressTimeSec <= pressTimeSec + DueToleranceSec &&
+                    Math.Abs(pressTimeSec - h.PressTimeSec) <= windowSec)
+                {
+                    hasDueExact = true;
+                    break;
+                }
+            }
+
             for (int i = _scanCursor; i < limit; i++)
             {
                 if (_matchedHits[i]) continue;
@@ -413,12 +441,16 @@ namespace AdofaiSimHand.Core.Runtime
                 else
                     keyPenalty = 24.0;
 
-                double skipWeight = (h.PhysicalKey == pressedKey && pressTimeSec >= h.PressTimeSec - 0.002)
+                bool isFutureHit = h.PressTimeSec > pressTimeSec + DueToleranceSec;
+                double skipWeight = (h.PhysicalKey == pressedKey && !isFutureHit)
                     ? 8.0
                     : 14.0;
-                double earlySkipPenalty = (skippedGroups > 0 && pressTimeSec < h.PressTimeSec - 0.002)
-                    ? (h.PressTimeSec - pressTimeSec) * 1000.0
-                    : 0.0;
+                double earlySkipPenalty = 0.0;
+                if (skippedGroups > 0 && isFutureHit)
+                {
+                    double futureMs = (h.PressTimeSec - pressTimeSec) * 1000.0;
+                    earlySkipPenalty = hasDueExact ? (40.0 + futureMs) : futureMs;
+                }
 
                 double score = absErrSec * 1000.0 + keyPenalty + skippedGroups * skipWeight + earlySkipPenalty;
 
@@ -457,6 +489,34 @@ namespace AdofaiSimHand.Core.Runtime
             }
 
             return CommitMatch(bestIdx, pressedKey, playerHand, pressTimeSec, skipped);
+        }
+
+        private double ScoreBatchExactCandidate(int hitIdx, double pressTimeSec)
+        {
+            var h = _plan.Hits[hitIdx];
+            double absErrMs = Math.Abs(pressTimeSec - h.PressTimeSec) * 1000.0;
+
+            int skippedDueGroups = 0;
+            int lastGroupId = int.MinValue;
+            for (int p = _scanCursor; p < hitIdx; p++)
+            {
+                if (_matchedHits[p]) continue;
+                var prior = _plan.Hits[p];
+                if (prior.PressTimeSec > pressTimeSec + DueToleranceSec) continue;
+                if (prior.ChordGroupId != h.ChordGroupId && prior.ChordGroupId != lastGroupId)
+                {
+                    skippedDueGroups++;
+                    lastGroupId = prior.ChordGroupId;
+                }
+            }
+
+            if (h.PressTimeSec > pressTimeSec + DueToleranceSec)
+            {
+                double futureMs = (h.PressTimeSec - pressTimeSec) * 1000.0;
+                return absErrMs + skippedDueGroups * 8.0 + 40.0 + futureMs;
+            }
+
+            return absErrMs + skippedDueGroups * 8.0;
         }
 
         private CoachMatchFeedback CommitMatch(int hitIdx, VirtualKeyCode pressedKey, HandSide? playerHand, double pressTimeSec, int skippedMissed)
