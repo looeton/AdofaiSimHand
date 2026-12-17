@@ -18,10 +18,18 @@ namespace AdofaiSimHand.Core.Planner
         public List<ExpandedInputAction> Members = new List<ExpandedInputAction>();
     }
 
+    internal enum HandAssignmentMode
+    {
+        Absolute = 0,
+        AlternateFromPrev = 1,
+        KeepPrev = 2
+    }
+
     internal sealed class TabubSegment
     {
         public int TabubId;
         public HandSide AssignedHand;
+        public HandAssignmentMode HandMode;
         public List<ChronologicalGroup> Groups = new List<ChronologicalGroup>();
         public string SegmentationReason;
         public bool HandLockedByOverride;
@@ -57,6 +65,7 @@ namespace AdofaiSimHand.Core.Planner
             {
                 TabubId = 0,
                 AssignedHand = currentHand,
+                HandMode = HandAssignmentMode.Absolute,
                 SegmentationReason = "StartHand"
             };
             var firstOverride = FindOverride(settings, chronoGroups[0].Members[0].TileIndex);
@@ -89,16 +98,26 @@ namespace AdofaiSimHand.Core.Planner
                 bool merge;
                 string mergeReason;
 
-                // P1: Override forces reset or different hand or explicit tabub size reached
+                // P1: Override forces reset, hand lock boundary, per-hand cap boundary, or explicit tabub size reached
                 if (ov != null && ov.ForceResetToStartHand && ov.StartTileIndex == g.Members[0].TileIndex)
                 {
                     merge = false;
                     mergeReason = $"OverrideReset(T{ov.StartTileIndex})";
                 }
-                else if (ov?.ForceHand != null && ov.ForceHand.Value != current.AssignedHand)
+                else if (ov?.ForceHand != null && (!current.HandLockedByOverride || ov.ForceHand.Value != current.AssignedHand))
                 {
                     merge = false;
                     mergeReason = $"OverrideHandSwitch({ov.ForceHand.Value})";
+                }
+                else if (current.HandLockedByOverride && (ov?.ForceHand == null || ov.ForceHand.Value != current.AssignedHand))
+                {
+                    merge = false;
+                    mergeReason = "OverrideHandEnd";
+                }
+                else if ((ov?.MaxKeysPerHand ?? -1) != (current.ActiveOverride?.MaxKeysPerHand ?? -1))
+                {
+                    merge = false;
+                    mergeReason = "OverrideCapBoundary";
                 }
                 else if (current.ActiveOverride?.ForceTabubSize != null && current.Groups.Count >= current.ActiveOverride.ForceTabubSize.Value)
                 {
@@ -146,22 +165,25 @@ namespace AdofaiSimHand.Core.Planner
                     continue;
                 }
 
-                // Close current tabub and decide hand for next tabub (Decision B: HandSwitch orthogonal to Merge!)
+                // Close current tabub and record hand-transition rule for next tabub (Decision B: HandSwitch orthogonal to Merge!)
                 rawTabubs.Add(current);
 
                 HandSide nextHand;
+                HandAssignmentMode nextHandMode;
                 bool handLocked = false;
                 string handReason;
 
                 if (ov?.ForceHand != null)
                 {
                     nextHand = ov.ForceHand.Value;
+                    nextHandMode = HandAssignmentMode.Absolute;
                     handLocked = true;
                     handReason = $"OverrideHand({nextHand})";
                 }
                 else if (ov != null && ov.ForceResetToStartHand && ov.StartTileIndex == g.Members[0].TileIndex)
                 {
                     nextHand = settings.StartingHand;
+                    nextHandMode = HandAssignmentMode.Absolute;
                     handReason = "OverrideResetStart";
                 }
                 else if (protectedRepeatGap)
@@ -169,32 +191,38 @@ namespace AdofaiSimHand.Core.Planner
                     if (settings.RepeatPatternPolicy == RepeatPatternHandPolicy.ResetToStartHand)
                     {
                         nextHand = settings.StartingHand;
+                        nextHandMode = HandAssignmentMode.Absolute;
                         handReason = "RepeatPolicy:ResetStart";
                     }
                     else
                     {
                         nextHand = Opposite(current.AssignedHand);
+                        nextHandMode = HandAssignmentMode.AlternateFromPrev;
                         handReason = "RepeatPolicy:Alternate";
                     }
                 }
                 else if (IsTrueIdlePause(gapMs, prev.GapFromPrevMs, g.GapToNextMs, stepMs, settings.FixedIdleResetMs))
                 {
                     nextHand = settings.StartingHand;
+                    nextHandMode = HandAssignmentMode.Absolute;
                     handReason = $"IdleReset({gapMs:F0}ms->Start:{nextHand})";
                 }
                 else if (settings.AlwaysIndexBpm > 0 && refBpm >= settings.AlwaysIndexBpm)
                 {
                     nextHand = Opposite(current.AssignedHand);
+                    nextHandMode = HandAssignmentMode.AlternateFromPrev;
                     handReason = $"AlwaysIndex({refBpm:F0}>={settings.AlwaysIndexBpm:F0})";
                 }
                 else if (settings.NeverIndexBpm > 0 && refBpm <= settings.NeverIndexBpm)
                 {
                     nextHand = current.AssignedHand;
+                    nextHandMode = HandAssignmentMode.KeepPrev;
                     handReason = $"NeverIndex({refBpm:F0}<={settings.NeverIndexBpm:F0})";
                 }
                 else
                 {
                     nextHand = Opposite(current.AssignedHand);
+                    nextHandMode = HandAssignmentMode.AlternateFromPrev;
                     handReason = "Alternate";
                 }
 
@@ -203,6 +231,7 @@ namespace AdofaiSimHand.Core.Planner
                 {
                     TabubId = rawTabubs.Count,
                     AssignedHand = currentHand,
+                    HandMode = nextHandMode,
                     HandLockedByOverride = handLocked,
                     ActiveOverride = ov,
                     SegmentationReason = $"{mergeReason} | {handReason}"
@@ -212,33 +241,50 @@ namespace AdofaiSimHand.Core.Planner
 
             rawTabubs.Add(current);
 
-            // Step 6: Split ultra-long single-hand bursts using multi-candidate beat-accent + consistency scoring.
+            // Step 6: Split ultra-long single-hand bursts first, THEN resolve relative hand alternation from the ACTUAL
+            // last emitted hand of the previous split segment (preserving Absolute rules like IdleReset & ForceHand!).
             var splitTabubs = new List<TabubSegment>(rawTabubs.Count);
+            HandSide? lastFinalHand = null;
             for (int t = 0; t < rawTabubs.Count; t++)
             {
                 var tab = rawTabubs[t];
+                HandSide startHand = tab.AssignedHand;
+                if (lastFinalHand.HasValue)
+                {
+                    if (tab.HandMode == HandAssignmentMode.AlternateFromPrev)
+                        startHand = Opposite(lastFinalHand.Value);
+                    else if (tab.HandMode == HandAssignmentMode.KeepPrev)
+                        startHand = lastFinalHand.Value;
+                }
+                tab.AssignedHand = startHand;
+
                 int maxCap = tab.ActiveOverride?.MaxKeysPerHand ?? 8;
                 maxCap = Math.Max(1, Math.Min(8, maxCap));
 
                 int totalMembers = CountMembers(tab.Groups);
-                bool shouldConsiderSplit = totalMembers > maxCap
-                    || (settings.EnableBeatAccentSplitting && tab.Groups.Count >= 6 && HasClearInternalBeatAccents(tab.Groups) && tab.ActiveOverride?.ForceTabubSize == null && !tab.HandLockedByOverride);
+                bool canSplitGroups = tab.Groups.Count >= 2;
+                bool shouldConsiderSplit = canSplitGroups && !tab.HandLockedByOverride
+                    && (totalMembers > maxCap
+                        || (settings.EnableBeatAccentSplitting && tab.Groups.Count >= 6 && HasClearInternalBeatAccents(tab.Groups) && tab.ActiveOverride?.ForceTabubSize == null));
 
-                if (!shouldConsiderSplit || tab.HandLockedByOverride)
+                if (!shouldConsiderSplit)
                 {
                     tab.TabubId = splitTabubs.Count;
                     splitTabubs.Add(tab);
+                    lastFinalHand = tab.AssignedHand;
                     continue;
                 }
 
                 var chunks = ChooseBestBurstSplit(tab.Groups, maxCap, settings.EnableBeatAccentSplitting);
-                HandSide h = tab.AssignedHand;
+                HandSide h = startHand;
                 for (int c = 0; c < chunks.Count; c++)
                 {
+                    if (chunks[c].Count == 0) continue;
                     var sub = new TabubSegment
                     {
                         TabubId = splitTabubs.Count,
                         AssignedHand = h,
+                        HandMode = c == 0 ? tab.HandMode : HandAssignmentMode.AlternateFromPrev,
                         HandLockedByOverride = false,
                         ActiveOverride = tab.ActiveOverride,
                         SegmentationReason = chunks.Count == 1
@@ -247,6 +293,7 @@ namespace AdofaiSimHand.Core.Planner
                     };
                     sub.Groups.AddRange(chunks[c]);
                     splitTabubs.Add(sub);
+                    lastFinalHand = h;
                     h = Opposite(h);
                 }
             }
@@ -304,26 +351,37 @@ namespace AdofaiSimHand.Core.Planner
                 int k = 0;
                 while (k + period < m)
                 {
+                    // Pre-check seed period BEFORE scanning forward: if any gap in [k..k+period-1] exceeds 400ms (or NaN),
+                    // jump directly past the last oversized gap so long uniform slow streams stay strictly O(N) instead of O(N^2)!
+                    int badIdx = -1;
+                    for (int c = period - 1; c >= 0; c--)
+                    {
+                        double g = gaps[k + c];
+                        if (double.IsNaN(g) || g > 400.0)
+                        {
+                            badIdx = k + c;
+                            break;
+                        }
+                    }
+                    if (badIdx >= 0)
+                    {
+                        k = badIdx + 1;
+                        continue;
+                    }
+
                     int matches = 0;
                     while (k + period + matches < m && GapsMatch(gaps[k + matches], gaps[k + period + matches]))
                         matches++;
 
-                    // Require at least one full period of consecutive matched gaps (i.e. >= 2 full cycles of gaps)
-                    // AND verify the cycle actually has rhythm contrast or steady short stream (not huge rests > 400ms).
+                    // Require at least one full period of consecutive matched gaps (i.e. >= 2 full cycles of gaps).
+                    // Seed cycle already passed maxCycleGap <= 400ms, so we ALWAYS advance k = spanEnd!
                     if (matches >= period)
                     {
-                        double maxCycleGap = 0;
-                        for (int c = 0; c < period; c++)
-                            if (gaps[k + c] > maxCycleGap) maxCycleGap = gaps[k + c];
-
-                        if (maxCycleGap <= 400.0)
-                        {
-                            int spanEnd = k + period + matches; // exclusive in gap array
-                            for (int gIdx = k; gIdx < spanEnd; gIdx++)
-                                protectedEntering[gIdx + 1] = true;
-                            k = spanEnd;
-                            continue;
-                        }
+                        int spanEnd = k + period + matches; // exclusive in gap array
+                        for (int gIdx = k; gIdx < spanEnd; gIdx++)
+                            protectedEntering[gIdx + 1] = true;
+                        k = spanEnd;
+                        continue;
                     }
                     k++;
                 }
@@ -356,6 +414,9 @@ namespace AdofaiSimHand.Core.Planner
             bool enableBeatAccent)
         {
             int n = groups.Count;
+            if (n <= 1)
+                return new List<List<ChronologicalGroup>> { new List<ChronologicalGroup>(groups) };
+
             var candidates = new List<List<int>>();
 
             // Candidate 1: Keep whole if feasible under maxHandCap
@@ -385,12 +446,13 @@ namespace AdofaiSimHand.Core.Planner
                 }
             }
 
-            // Candidate 4: Balanced minimum-hand-switch splits (e.g. 9 -> 5+4 and 4+5, 10 -> 5+5, 11 -> 6+5 and 5+6)
+            // Candidate 4: Balanced minimum-hand-switch splits (only when minParts <= n so zero-sized chunks can NEVER exist!)
             int minParts = Math.Max(2, (int)Math.Ceiling((double)n / maxHandCap));
+            if (minParts <= n)
             {
                 int baseSz = n / minParts;
                 int rem = n % minParts;
-                if (baseSz + (rem > 0 ? 1 : 0) <= maxHandCap)
+                if (baseSz >= 1 && baseSz + (rem > 0 ? 1 : 0) <= maxHandCap)
                 {
                     var frontHeavy = new List<int>(minParts);
                     for (int p = 0; p < minParts; p++) frontHeavy.Add(baseSz + (p < rem ? 1 : 0));
@@ -405,10 +467,9 @@ namespace AdofaiSimHand.Core.Planner
                 }
             }
 
-            // Fallback greedy split if multi-tap members exceeded cap inside uniform group counts
-            if (candidates.Count == 0)
+            // Always include member-count-aware greedy split (guaranteed strictly positive chunk sizes; isolates oversized chords cleanly).
+            var greedyFallback = new List<int>();
             {
-                var fallback = new List<int>();
                 int acc = 0;
                 int cnt = 0;
                 for (int i = 0; i < n; i++)
@@ -416,15 +477,22 @@ namespace AdofaiSimHand.Core.Planner
                     int mc = groups[i].Members.Count;
                     if (cnt > 0 && acc + mc > maxHandCap)
                     {
-                        fallback.Add(cnt);
+                        greedyFallback.Add(cnt);
                         acc = 0;
                         cnt = 0;
                     }
                     acc += mc;
                     cnt++;
+                    if (mc > maxHandCap)
+                    {
+                        // Isolate an oversized simultaneous chord group in its own chunk so SolveJointly can split it across hands or report conflict.
+                        greedyFallback.Add(cnt);
+                        acc = 0;
+                        cnt = 0;
+                    }
                 }
-                if (cnt > 0) fallback.Add(cnt);
-                candidates.Add(fallback);
+                if (cnt > 0) greedyFallback.Add(cnt);
+                candidates.Add(greedyFallback);
             }
 
             // Score feasible candidates transparently
@@ -445,12 +513,13 @@ namespace AdofaiSimHand.Core.Planner
             }
 
             if (bestSizes == null)
-                bestSizes = candidates[0];
+                bestSizes = greedyFallback;
 
             var result = new List<List<ChronologicalGroup>>(bestSizes.Count);
             int offset = 0;
             foreach (int sz in bestSizes)
             {
+                if (sz <= 0) continue;
                 result.Add(groups.GetRange(offset, sz));
                 offset += sz;
             }
@@ -480,9 +549,11 @@ namespace AdofaiSimHand.Core.Planner
 
         private static bool ValidateSplitRespectsMemberCap(List<ChronologicalGroup> groups, List<int> sizes, int maxHandCap)
         {
+            if (sizes == null || sizes.Count == 0) return false;
             int offset = 0;
             foreach (int sz in sizes)
             {
+                if (sz <= 0 || offset + sz > groups.Count) return false;
                 int members = 0;
                 for (int i = 0; i < sz; i++)
                     members += groups[offset + i].Members.Count;

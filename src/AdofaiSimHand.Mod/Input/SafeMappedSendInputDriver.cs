@@ -43,6 +43,8 @@ namespace AdofaiSimHand.Mod.Input
         private const int VK_SHIFT = 0x10;
         private const int VK_CONTROL = 0x11;
         private const int VK_MENU = 0x12;
+        private const int VK_LWIN = 0x5B;
+        private const int VK_RWIN = 0x5C;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct INPUT
@@ -99,13 +101,25 @@ namespace AdofaiSimHand.Mod.Input
 
         private readonly uint _ownProcessId;
         private readonly HashSet<VirtualKeyCode> _activeHeldKeys = new HashSet<VirtualKeyCode>();
+        private readonly HashSet<VirtualKeyCode> _unconfirmedReleaseKeys = new HashSet<VirtualKeyCode>();
         private bool _armed;
         private bool _trippedByFocusOrError;
         private string _tripReason;
 
-        public bool IsArmed => _armed && !_trippedByFocusOrError;
+        public bool IsArmed => _armed && !_trippedByFocusOrError && _unconfirmedReleaseKeys.Count == 0;
         public bool IsTripped => _trippedByFocusOrError;
         public string TripReason => _tripReason;
+        public int HeldKeyCount => _activeHeldKeys.Count;
+        public bool HasUnconfirmedReleasedKeys => _unconfirmedReleaseKeys.Count > 0;
+
+        public string FormatUnconfirmedHeldKeys()
+        {
+            if (_unconfirmedReleaseKeys.Count == 0) return string.Empty;
+            var labels = new List<string>(_unconfirmedReleaseKeys.Count);
+            foreach (var vk in _unconfirmedReleaseKeys)
+                labels.Add(VirtualKeyCodeInfo.ToShortLabel(vk));
+            return string.Join(", ", labels);
+        }
 
         public SafeMappedSendInputDriver()
         {
@@ -114,6 +128,14 @@ namespace AdofaiSimHand.Mod.Input
 
         public void Arm()
         {
+            if (_activeHeldKeys.Count > 0 || _unconfirmedReleaseKeys.Count > 0)
+            {
+                if (!ReleaseAllHeldKeys())
+                {
+                    _armed = false;
+                    return;
+                }
+            }
             _trippedByFocusOrError = false;
             _tripReason = null;
             _armed = true;
@@ -144,7 +166,7 @@ namespace AdofaiSimHand.Mod.Input
 
         public void OnFocusLost()
         {
-            if (_armed || _activeHeldKeys.Count > 0)
+            if (_armed || _activeHeldKeys.Count > 0 || _unconfirmedReleaseKeys.Count > 0)
             {
                 DisarmAndReleaseAll("窗口失焦：已立即停止 SendInput 并松开全部按键（切回焦点后不会自动续发）。");
             }
@@ -162,7 +184,9 @@ namespace AdofaiSimHand.Mod.Input
         {
             return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0
                 || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0
-                || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0
+                || (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
         }
 
         /// <summary>
@@ -173,6 +197,14 @@ namespace AdofaiSimHand.Mod.Input
         {
             if (batch == null || batch.Count == 0)
                 return new SendInputResult(true, 0, 0);
+
+            if (HasUnconfirmedReleasedKeys)
+            {
+                ReleaseAllHeldKeys();
+                if (HasUnconfirmedReleasedKeys)
+                    return new SendInputResult(false, (uint)batch.Count, 0,
+                        $"存在未确认释放按键 ({FormatUnconfirmedHeldKeys()})，已禁止发送新按键。");
+            }
 
             if (!IsArmed)
                 return new SendInputResult(false, (uint)batch.Count, 0, "Driver not armed or tripped.");
@@ -187,10 +219,14 @@ namespace AdofaiSimHand.Mod.Input
             {
                 // Release held keys immediately so no OS shortcut (Ctrl+W / Alt+F4 / Shift+Tab) can fire,
                 // but treat physical Ctrl/Alt/Shift (e.g. Ctrl+R restart or Ctrl+F10 UMM) as a temporary pause
-                // rather than permanently overwriting RunMode to CoachOverlayOnly.
-                ReleaseAllHeldKeys();
+                // rather than permanently overwriting RunMode to CoachOverlayOnly (unless release itself fails!).
+                bool releasedAll = ReleaseAllHeldKeys();
+                if (!releasedAll)
+                {
+                    return new SendInputResult(false, (uint)batch.Count, 0, _tripReason, isTemporaryPause: false);
+                }
                 return new SendInputResult(false, (uint)batch.Count, 0,
-                    "检测到物理修饰键 (Ctrl/Alt/Shift) 正被按住：已暂停本拍 SendInput 并松开按键。",
+                    "检测到物理修饰键 (Ctrl/Alt/Shift/Win) 正被按住：已暂停本拍 SendInput 并松开按键。",
                     isTemporaryPause: true);
             }
 
@@ -248,22 +284,37 @@ namespace AdofaiSimHand.Mod.Input
             return new SendInputResult(true, (uint)inputs.Length, sent);
         }
 
-        public void ReleaseAllHeldKeys()
+        /// <summary>
+        /// Releases all tracked held / previously-unconfirmed keys. Only removes keys actually confirmed by
+        /// Win32 SendInput's return count; any unsent keys remain tracked, block new presses, and allow limited retries.
+        /// Returns true iff all tracked keys are confirmed released.
+        /// </summary>
+        public bool ReleaseAllHeldKeys(int maxAttempts = 2)
         {
-            if (_activeHeldKeys.Count == 0) return;
+            if (_activeHeldKeys.Count == 0 && _unconfirmedReleaseKeys.Count == 0)
+                return true;
 
-            var toRelease = new List<VirtualKeyCode>(_activeHeldKeys);
-            _activeHeldKeys.Clear();
+            var pendingSet = new HashSet<VirtualKeyCode>(_activeHeldKeys);
+            foreach (var vk in _unconfirmedReleaseKeys)
+                pendingSet.Add(vk);
 
-            var inputs = new List<INPUT>(toRelease.Count);
-            foreach (var vk in toRelease)
+            var remainingKeys = new List<VirtualKeyCode>(pendingSet.Count);
+            var remainingInputs = new List<INPUT>(pendingSet.Count);
+
+            foreach (var vk in pendingSet)
             {
-                if (VirtualKeyCodeInfo.IsLockKey(vk)) continue; // never toggle lock keys
-                if (!VirtualKeyCodeInfo.TryGetScanCode(vk, out var sc)) continue;
+                if (VirtualKeyCodeInfo.IsLockKey(vk) || !VirtualKeyCodeInfo.TryGetScanCode(vk, out var sc))
+                {
+                    // Lock keys / unmappable keys are never sent down by DispatchBatch; drop from tracking.
+                    _activeHeldKeys.Remove(vk);
+                    _unconfirmedReleaseKeys.Remove(vk);
+                    continue;
+                }
 
                 uint flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
                 if (sc.IsExtended) flags |= KEYEVENTF_EXTENDEDKEY;
-                inputs.Add(new INPUT
+                remainingKeys.Add(vk);
+                remainingInputs.Add(new INPUT
                 {
                     type = INPUT_KEYBOARD,
                     U = new InputUnion
@@ -273,12 +324,54 @@ namespace AdofaiSimHand.Mod.Input
                 });
             }
 
-            if (inputs.Count > 0)
+            if (remainingInputs.Count == 0)
+                return true;
+
+            int attempts = Math.Max(1, maxAttempts);
+            int lastErr = 0;
+
+            for (int attempt = 0; attempt < attempts && remainingInputs.Count > 0; attempt++)
             {
-                uint sent = SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
-                if (sent < inputs.Count)
-                    Main.LogWarning($"ReleaseAllHeldKeys partial SendInput ({sent}/{inputs.Count}).");
+                uint sent = SendInput((uint)remainingInputs.Count, remainingInputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+                int sentCount = (int)Math.Min(sent, (uint)remainingInputs.Count);
+
+                for (int i = 0; i < sentCount; i++)
+                {
+                    var releasedVk = remainingKeys[i];
+                    _activeHeldKeys.Remove(releasedVk);
+                    _unconfirmedReleaseKeys.Remove(releasedVk);
+                }
+
+                if (sentCount >= remainingInputs.Count)
+                {
+                    remainingKeys.Clear();
+                    remainingInputs.Clear();
+                    break;
+                }
+
+                lastErr = Marshal.GetLastWin32Error();
+                if (sentCount > 0)
+                {
+                    remainingKeys.RemoveRange(0, sentCount);
+                    remainingInputs.RemoveRange(0, sentCount);
+                }
             }
+
+            if (remainingKeys.Count > 0)
+            {
+                foreach (var stuckVk in remainingKeys)
+                {
+                    _activeHeldKeys.Add(stuckVk);
+                    _unconfirmedReleaseKeys.Add(stuckVk);
+                }
+                _armed = false;
+                _trippedByFocusOrError = true;
+                _tripReason = $"松键未完全送达 (Win32Error={lastErr})，仍有未确认释放按键: {FormatUnconfirmedHeldKeys()}；已禁止新按键发送，请切回窗口按 F11 重试或手动轻按对应键。";
+                Main.LogWarning(_tripReason);
+                return false;
+            }
+
+            return true;
         }
     }
 }

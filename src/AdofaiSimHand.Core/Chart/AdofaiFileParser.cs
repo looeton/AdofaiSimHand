@@ -50,6 +50,28 @@ namespace AdofaiSimHand.Core.Chart
             double currentBeat = 0.0;
             double prevExitAngle = 0.0;
 
+            // Apply any floor-0 initialization events (Twirl / SetSpeed / MultiPlanet / AutoPlayTiles)
+            if (actionsByFloor.TryGetValue(0, out var floor0Actions) && floor0Actions != null)
+            {
+                foreach (var act in floor0Actions)
+                {
+                    string et = GetString(act, "eventType", "");
+                    switch (et)
+                    {
+                        case "Twirl": isCcw = !isCcw; break;
+                        case "SetSpeed": currentBpm = ComputeNewBpm(act, currentBpm); break;
+                        case "MultiPlanet":
+                            string planets = GetString(act, "planets", "TwoPlanets");
+                            numPlanets = planets.IndexOf("Three", StringComparison.OrdinalIgnoreCase) >= 0 ? 3 : 2;
+                            break;
+                        case "AutoPlayTiles":
+                            string enabled = GetString(act, "enabled", "Enabled");
+                            autoEnabled = !enabled.Equals("Disabled", StringComparison.OrdinalIgnoreCase);
+                            break;
+                    }
+                }
+            }
+
             for (int i = 0; i < angles.Count; i++)
             {
                 int floor = i + 1;
@@ -189,6 +211,33 @@ namespace AdofaiSimHand.Core.Chart
                 });
 
                 prevExitAngle = NormalizeAngle(rawAngle);
+            }
+
+            // Resolve 0-duration Holds (duration == 0 in ADOFAI spans to the next tile without adding extra beats)
+            for (int i = 0; i < tiles.Count; i++)
+            {
+                var t = tiles[i];
+                if (!t.IsHold || t.HoldEndTime1xSec > t.HitTime1xSec + 1e-6) continue;
+
+                double resolvedEnd = (i + 1 < tiles.Count && tiles[i + 1].HitTime1xSec > t.HitTime1xSec + 1e-6)
+                    ? tiles[i + 1].HitTime1xSec
+                    : t.HitTime1xSec + (60.0 / Math.Max(1e-3, t.TileBpm));
+
+                tiles[i] = new TileEvent
+                {
+                    TileIndex = t.TileIndex,
+                    HitTime1xSec = t.HitTime1xSec,
+                    TileBpm = t.TileBpm,
+                    AngleDeg = t.AngleDeg,
+                    BeatNumber = t.BeatNumber,
+                    IsMidspin = t.IsMidspin,
+                    IsAutoPlay = t.IsAutoPlay,
+                    IsFreeRoam = t.IsFreeRoam,
+                    IsHold = true,
+                    HoldEndTime1xSec = resolvedEnd,
+                    NumPlanets = t.NumPlanets,
+                    TapsNeeded = t.TapsNeeded
+                };
             }
 
             return new ChartTimeline

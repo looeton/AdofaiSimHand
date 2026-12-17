@@ -286,5 +286,131 @@ namespace AdofaiSimHand.Tests
             Assert.Equal(2, summary.DispatchedKeyUps);
             Assert.Empty(sched.ActiveHeldKeys);
         }
+
+        [Fact]
+        public void CoachMatcher_MissingOneChordMember_AlignsNextExactHitWithoutSwallowing()
+        {
+            // Regression for review #06: 0ms chord (2 keys), 50ms single key. Press chord[0] + next tile's exact key -> miss chord[1], exact-match tile #2!
+            var tiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200, TapsNeeded = 2 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.050, TileBpm = 200, TapsNeeded = 1 }
+            };
+            var chart = new ChartTimeline { BaseBpm = 200, Tiles = tiles, ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 200) };
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var plan = new Human16KPlanner().Plan(chart, layout, new PlannerSettings());
+
+            var matcher = new LiveCoachMatcher();
+            matcher.Reset(plan, layout);
+            var fb0 = matcher.RecordRealPlayerPress(plan.Hits[0].PhysicalKey, 0.0);
+            var fb2 = matcher.RecordRealPlayerPress(plan.Hits[2].PhysicalKey, 0.050);
+            matcher.ObserveTimelineClock(0.5);
+
+            Assert.True(fb0.Matched && fb0.ExactKeyMatched);
+            Assert.True(fb2.Matched && fb2.ExactKeyMatched);
+            Assert.Equal(2, fb2.MatchedTileIndex);
+            Assert.Equal(1, fb2.SkippedMissedCount);
+            Assert.Equal(2, matcher.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(1, matcher.RealPlayerStats.MissedRecommendedCount);
+        }
+
+        [Fact]
+        public void CoachMatcher_ShortGapSingleMiss_FullChordMiss_AndAdjacentSameKey_AlignCleanly()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var planner = new Human16KPlanner();
+
+            // 1) 10ms gap, miss 1 of 2 chord members, press Tile #2's exact key on time
+            var tiles10 = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200, TapsNeeded = 2 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.010, TileBpm = 200, TapsNeeded = 1 }
+            };
+            var plan10 = planner.Plan(new ChartTimeline { BaseBpm = 200, Tiles = tiles10, ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles10, 200) }, layout, new PlannerSettings());
+            var m10 = new LiveCoachMatcher();
+            m10.Reset(plan10, layout);
+            m10.RecordRealPlayerPress(plan10.Hits[0].PhysicalKey, 0.0);
+            m10.ObserveTimelineClock(0.010);
+            var fb10 = m10.RecordRealPlayerPress(plan10.Hits[2].PhysicalKey, 0.010);
+            m10.ObserveTimelineClock(0.5);
+            Assert.Equal(2, fb10.MatchedTileIndex);
+            Assert.True(fb10.ExactKeyMatched);
+            Assert.Equal(2, m10.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(1, m10.RealPlayerStats.MissedRecommendedCount);
+
+            // 2) 50ms gap, miss BOTH chord members, press Tile #2's exact key on time
+            var tiles50 = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200, TapsNeeded = 2 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.050, TileBpm = 200, TapsNeeded = 1 }
+            };
+            var plan50 = planner.Plan(new ChartTimeline { BaseBpm = 200, Tiles = tiles50, ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles50, 200) }, layout, new PlannerSettings());
+            var m50 = new LiveCoachMatcher();
+            m50.Reset(plan50, layout);
+            m50.ObserveTimelineClock(0.050);
+            var fb50 = m50.RecordRealPlayerPress(plan50.Hits[2].PhysicalKey, 0.050);
+            m50.ObserveTimelineClock(0.5);
+            Assert.Equal(2, fb50.MatchedTileIndex);
+            Assert.True(fb50.ExactKeyMatched);
+            Assert.Equal(1, m50.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(2, m50.RealPlayerStats.MissedRecommendedCount);
+
+            // 3) Adjacent same-key taps (100ms E, 200ms E via IdleReset / forced key): hitting at 100ms & 200ms matches 1 then 2!
+            var sameKeySettings = new PlannerSettings
+            {
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 2, ForcePhysicalKey = VirtualKeyCode.E }
+                }
+            };
+            var planSame = planner.Plan(MakeTimesMs(100, 200), layout, sameKeySettings);
+            var mSame = new LiveCoachMatcher();
+            mSame.Reset(planSame, layout);
+            var s1 = mSame.RecordRealPlayerPress(VirtualKeyCode.E, 0.105);
+            var s2 = mSame.RecordRealPlayerPress(VirtualKeyCode.E, 0.200);
+            Assert.Equal(1, s1.MatchedTileIndex);
+            Assert.Equal(2, s2.MatchedTileIndex);
+            Assert.Equal(2, mSame.RealPlayerStats.ExactKeyMatchedCount);
+        }
+
+        [Fact]
+        public void Scheduler_LeadClockVsActualClock_MarkSendFailed_AndSeparateCallbackObservation()
+        {
+            // Regression for Mod #3 & #4:
+            // 1) Lead-compensated stepClock triggers early, while actualClockSec preserves true negative DispatchLatenessMs;
+            // 2) MarkSendFailed excludes unsent KeyDown from DispatchedKeyDowns and suppresses its orphan KeyUp;
+            // 3) Recording callback observation with null true judgment keeps Clock 3 Unknown!
+            var chart = MakeTimesMs(100, 300);
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var plan = new Human16KPlanner().Plan(chart, layout, new PlannerSettings());
+            var sched = new PlaybackSchedulerCore { MaxLateDispatchMs = 45.0 };
+            sched.LoadPlan(plan, startTileIndex: 1, startClockSec: 0.0);
+
+            // Step with +8ms lead (stepClock=100ms, actualClock=92ms): dispatches Hit #0, records actual -8ms lateness!
+            var evs1 = sched.Step(currentTimeSec: 0.100, enforceAutoExecutableGate: true, actualClockSec: 0.092);
+            var down0 = Assert.Single(evs1, e => e.SourceEvent.Kind == ScheduledKeyEventKind.KeyDown && e.Status == DispatchStatus.Dispatched);
+            Assert.Equal(-8.0, down0.DispatchLatenessMs, 3);
+
+            // Record callback observation where true judgment timestamp is unavailable (null)
+            Assert.True(sched.RecordGameJudgmentObservation(down0.SourceEvent.ActionIndex, trueGameJudgedTimeSec: null, callbackObservedTimeSec: 0.106));
+            Assert.Null(down0.GameJudgedTimeSec);
+            Assert.Equal(0.106, down0.CallbackObservedTimeSec.Value, 5);
+
+            // Advance to Hit #1 (300ms) and simulate Win32 SendInput rejection!
+            var evs2 = sched.Step(currentTimeSec: 0.300, enforceAutoExecutableGate: true, actualClockSec: 0.300);
+            var down1 = Assert.Single(evs2, e => e.SourceEvent.TileIndex == 2 && e.SourceEvent.Kind == ScheduledKeyEventKind.KeyDown);
+            Assert.True(sched.MarkSendFailed(down1.SourceEvent.ActionIndex, isKeyDown: true));
+
+            // Subsequent Step past Hit #1's release MUST NOT emit an orphan KeyUp for the failed KeyDown!
+            var evsAfter = sched.Step(currentTimeSec: 0.500, enforceAutoExecutableGate: true, actualClockSec: 0.500);
+            Assert.DoesNotContain(evsAfter, e => e.SourceEvent.TileIndex == 2);
+
+            var summary = sched.ComputeTelemetrySummary();
+            Assert.Equal(1, summary.DispatchedKeyDowns);
+            Assert.Equal(1, summary.SendFailedKeyDownCount);
+            Assert.Equal(0, summary.KnownGameJudgmentCount);
+            Assert.Equal(1, summary.UnknownGameJudgmentCount);
+            Assert.Null(summary.GameJudgedAbsErrorP95Ms);
+        }
     }
 }

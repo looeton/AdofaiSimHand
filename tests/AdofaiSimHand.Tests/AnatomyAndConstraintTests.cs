@@ -234,10 +234,16 @@ namespace AdofaiSimHand.Tests
             Assert.Single(canRel.Actions);
             Assert.True(canRel.Actions[0].IsMandatoryHold);
 
+            // CanHitEnd still has requireHolding == true in ADOFAI, so TapAtEnd MUST hold the start key past the end tap!
             var canTap = TileToActionExpander.Expand(holdOnlyChart, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.CanHitEnd, CanHitEndStrategy = AllowEndTapStrategy.TapAtEnd });
             Assert.Equal(2, canTap.Actions.Count);
-            Assert.False(canTap.Actions[0].IsMandatoryHold);
+            Assert.True(canTap.Actions[0].IsMandatoryHold);
+            Assert.True(canTap.Actions[0].MandatoryHoldEnd1xSec > 0.500);
             Assert.Equal(0.500, canTap.Actions[1].TargetTime1xSec, 4);
+            Assert.False(canTap.Actions[1].IsMandatoryHold);
+            var canTapPlan = new Human16KPlanner().Plan(holdOnlyChart, Key16Presets.CreateJipper16KJrpDefault(), new PlannerSettings(), new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.CanHitEnd, CanHitEndStrategy = AllowEndTapStrategy.TapAtEnd });
+            Assert.True(canTapPlan.CanAutoExecute);
+            Assert.NotEqual(canTapPlan.Hits[0].PhysicalKey, canTapPlan.Hits[1].PhysicalKey);
 
             // 3) NoHoldNeeded: 0ms tap + 500ms end tap!
             var noHold = TileToActionExpander.Expand(holdOnlyChart, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.NoHoldNeeded });
@@ -489,6 +495,114 @@ namespace AdofaiSimHand.Tests
                 Assert.NotEqual(VirtualKeyCode.Q, h.PhysicalKey);
                 Assert.NotEqual(VirtualKeyCode.W, h.PhysicalKey);
             });
+        }
+
+        [Fact]
+        public void EnableHumanJitter_NeverReordersRapidHits_AndSyncsTarget1x()
+        {
+            var chart = MakeBurstMs(new double[] { 0, 3.7, 7.4, 11.1, 14.8, 18.5, 22.2, 25.9 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings
+            {
+                MaxIndexBpm = 700.0,
+                EnableHumanJitter = true,
+                JitterSigmaMs = 6.0,
+                JitterSeed = 12345
+            };
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            for (int i = 1; i < plan.Hits.Count; i++)
+            {
+                Assert.True(plan.Hits[i].PressTimeSec > plan.Hits[i - 1].PressTimeSec);
+                Assert.Equal(plan.Hits[i].PressTimeSec, plan.Hits[i].TargetTime1xSec, 6);
+            }
+        }
+
+        [Fact]
+        public void DoubleTapTile_WithPerHandCap1_SplitsAcrossHands_AndLockedHandReportsConflict()
+        {
+            // Regression for review #01: single double-tap tile + MaxKeysPerHand=1 MUST NOT throw ArgumentOutOfRangeException!
+            var tiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200, TapsNeeded = 2 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.5, TileBpm = 200, TapsNeeded = 1 }
+            };
+            var chart = new ChartTimeline
+            {
+                ChartName = "DoubleTapCap1",
+                BaseBpm = 200,
+                Tiles = tiles,
+                ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 200)
+            };
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+
+            // Unlocked hand: splits 1 left + 1 right cleanly!
+            var sUnlocked = new PlannerSettings();
+            sUnlocked.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 1, MaxKeysPerHand = 1 });
+            var pUnlocked = new Human16KPlanner().Plan(chart, layout, sUnlocked);
+            Assert.True(pUnlocked.CanAutoExecute);
+            Assert.Equal(3, pUnlocked.Hits.Count);
+            Assert.NotEqual(pUnlocked.Hits[0].AssignedHand, pUnlocked.Hits[1].AssignedHand);
+
+            // Locked hand + cap 1 on 2 simultaneous taps: impossible -> explicit diagnostic & CanAutoExecute == false!
+            var sLocked = new PlannerSettings();
+            sLocked.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 1, MaxKeysPerHand = 1, ForceHand = HandSide.Left });
+            var pLocked = new Human16KPlanner().Plan(chart, layout, sLocked);
+            Assert.False(pLocked.CanAutoExecute);
+            Assert.Contains(pLocked.Diagnostics, d => d.Code == "OVERRIDE_HAND_CAP_CONFLICT");
+        }
+
+        [Fact]
+        public void ForcedHand_WithPerHandCap2_OnFourHitBurst_NeverSilentlyExceedsCap()
+        {
+            // Regression for review #03: ForceHand=Left + MaxKeysPerHand=2 on 0,20,40,60ms must NOT allow 4 Left keys!
+            var chart = MakeBurstMs(new double[] { 0, 20, 40, 60 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings();
+            settings.TileOverrides.Add(new TileOverrideRule
+            {
+                StartTileIndex = 1,
+                EndTileIndex = 4,
+                ForceHand = HandSide.Left,
+                MaxKeysPerHand = 2
+            });
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            Assert.False(plan.CanAutoExecute);
+            Assert.Contains(plan.Diagnostics, d => d.Code == "OVERRIDE_HAND_CAP_CONFLICT");
+            Assert.Equal(2, plan.Hits.Count(h => h.IsExecutable));
+            Assert.Equal(2, plan.Hits.Count(h => !h.IsExecutable));
+        }
+
+        [Fact]
+        public void LockOriginal1x_SpeedProjection_RespectsQwertyActuatorOccupancyAndBlocksInfeasibleSpeed()
+        {
+            // Regression for review #04: QWERTY UpperMid 0,20,40,60,80ms projected to 2x & 3x.
+            var chart = MakeBurstMs(new double[] { 0, 20, 40, 60, 80 });
+            var qwerty = Key16Presets.CreateQwertyUpperMid16K();
+
+            // 1) At 2.0x with shortening allowed: LeftRing S (0ms) must shorten release <= 22ms before W (40ms)!
+            var plan2x = new Human16KPlanner().Plan(chart, qwerty, new PlannerSettings { PlaybackSpeed = 2.0, AllowHoldShorteningForFeasibility = true });
+            Assert.True(plan2x.CanAutoExecute);
+            var lastByAct = new Dictionary<ActuatorId, PlannedHit>();
+            foreach (var h in plan2x.Hits)
+            {
+                if (lastByAct.TryGetValue(h.ResolvedActuator, out var prior))
+                {
+                    Assert.True(prior.ReleaseTimeSec <= h.PressTimeSec - 0.018 + 1e-6,
+                        $"{h.ResolvedActuator}: {prior.KeyLabel} up at {prior.ReleaseTimeSec * 1000:F2}ms vs {h.KeyLabel} down at {h.PressTimeSec * 1000:F2}ms");
+                }
+                lastByAct[h.ResolvedActuator] = h;
+            }
+
+            // 2) At 2.0x with shortening DISABLED: S holds 60ms while W arrives at 40ms -> must block auto execution!
+            var plan2xStrict = new Human16KPlanner().Plan(chart, qwerty, new PlannerSettings { PlaybackSpeed = 2.0, AllowHoldShorteningForFeasibility = false });
+            Assert.False(plan2xStrict.CanAutoExecute);
+            Assert.Contains(plan2xStrict.Diagnostics, d => d.Code == "SPEED_PROJECTED_ACTUATOR_CONFLICT");
+
+            // 3) At 3.0x even with shortening enabled: 80/3 = 26.67ms < MinHold(15ms)+Switch(18ms)=33ms -> must block!
+            var plan3x = new Human16KPlanner().Plan(chart, qwerty, new PlannerSettings { PlaybackSpeed = 3.0, AllowHoldShorteningForFeasibility = true });
+            Assert.False(plan3x.CanAutoExecute);
+            Assert.Contains(plan3x.Diagnostics, d => d.Code == "SPEED_PROJECTED_ACTUATOR_CONFLICT");
         }
     }
 }

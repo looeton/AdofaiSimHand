@@ -144,33 +144,34 @@ namespace AdofaiSimHand.Core.Runtime
             }
 
             // Check if the current cursor belongs to a concurrent chord group (ChordSize > 1).
-            // Within the same ChordGroupId, allow UNORDERED key-set matching!
+            // Within the same ChordGroupId, allow UNORDERED key-set matching ONLY when the pressed key
+            // is an EXACT remaining member of that chord; otherwise fall through to lookahead scoring so
+            // missing one chord member cannot swallow the next tile's exact on-time press!
             int firstChordGroup = _plan.Hits[_scanCursor].ChordGroupId;
             double firstGroupTime = _plan.Hits[_scanCursor].PressTimeSec;
-            if (Math.Abs(pressTimeSec - firstGroupTime) <= windowSec)
+            int handChordIdx = -1;
+            if (Math.Abs(pressTimeSec - firstGroupTime) <= windowSec && _plan.Hits[_scanCursor].ChordSize > 1)
             {
                 int exactChordIdx = -1;
-                int handChordIdx = -1;
-                int anyChordIdx = -1;
                 for (int i = _scanCursor; i < _plan.Hits.Count && _plan.Hits[i].ChordGroupId == firstChordGroup; i++)
                 {
                     if (_matchedHits[i]) continue;
                     var h = _plan.Hits[i];
-                    if (anyChordIdx < 0) anyChordIdx = i;
                     if (h.PhysicalKey == pressedKey && exactChordIdx < 0) exactChordIdx = i;
                     if (playerHand.HasValue && h.AssignedHand == playerHand.Value && handChordIdx < 0) handChordIdx = i;
                 }
 
-                // If the group is a multi-key chord, prefer exact key match inside that chord regardless of L/R arrival order!
-                if (_plan.Hits[_scanCursor].ChordSize > 1 && anyChordIdx >= 0)
+                if (exactChordIdx >= 0)
                 {
-                    int chosen = exactChordIdx >= 0 ? exactChordIdx : (handChordIdx >= 0 ? handChordIdx : anyChordIdx);
-                    return CommitMatch(chosen, pressedKey, playerHand, pressTimeSec, skippedMissed: 0);
+                    return CommitMatch(exactChordIdx, pressedKey, playerHand, pressTimeSec, skippedMissed: 0);
                 }
             }
 
-            // Otherwise search strictly forward within lookahead for best temporal alignment
-            // (sequential pseudos keep chronological order unless the player clearly missed the earlier hit).
+            // Otherwise search strictly forward within lookahead for best alignment:
+            // - Count distinct skipped ChordGroupIds (so missing a 2-key chord isn't double-penalized vs a single tap);
+            // - Prefer exact-key hits aligned with pressTimeSec over stale wrong-key slots in an earlier group;
+            // - Penalize jumping ahead to a future hit whose target time is still ahead of pressTimeSec so reversed
+            //   sequential pseudos (e.g. 10-20ms apart) still preserve chronological order!
             int bestIdx = -1;
             double bestScore = double.PositiveInfinity;
             int limit = Math.Min(_plan.Hits.Count, _scanCursor + Math.Max(1, RealignLookaheadHits));
@@ -182,18 +183,32 @@ namespace AdofaiSimHand.Core.Runtime
                 double absErrSec = Math.Abs(pressTimeSec - h.PressTimeSec);
                 if (absErrSec > windowSec) continue;
 
-                // Preserve chronological order for closely spaced pseudos: skipping an unmatched earlier hit
-                // incurs a strong chronological penalty unless the press is clearly much closer to the later hit.
-                int skippedPrior = 0;
+                int skippedGroups = 0;
+                int lastSkippedGroupId = int.MinValue;
                 for (int p = _scanCursor; p < i; p++)
-                    if (!_matchedHits[p] && _plan.Hits[p].ChordGroupId != h.ChordGroupId) skippedPrior++;
-
-                double score = absErrSec * 1000.0 + skippedPrior * 45.0;
-                if (skippedPrior > 0 && h.PhysicalKey == pressedKey && pressTimeSec >= h.PressTimeSec - 0.035)
                 {
-                    // Realignment bonus when player clearly skipped an earlier hit and landed cleanly on the next expected key
-                    score -= 35.0;
+                    if (_matchedHits[p]) continue;
+                    int cg = _plan.Hits[p].ChordGroupId;
+                    if (cg != h.ChordGroupId && cg != lastSkippedGroupId)
+                    {
+                        skippedGroups++;
+                        lastSkippedGroupId = cg;
+                    }
                 }
+
+                double keyPenalty;
+                if (h.PhysicalKey == pressedKey)
+                    keyPenalty = 0.0;
+                else if (playerHand.HasValue && h.AssignedHand == playerHand.Value)
+                    keyPenalty = 18.0;
+                else
+                    keyPenalty = 24.0;
+
+                double earlySkipPenalty = (skippedGroups > 0 && pressTimeSec < h.PressTimeSec - 0.002)
+                    ? (h.PressTimeSec - pressTimeSec) * 1000.0
+                    : 0.0;
+
+                double score = absErrSec * 1000.0 + keyPenalty + skippedGroups * 14.0 + earlySkipPenalty;
 
                 if (score < bestScore)
                 {
@@ -206,6 +221,11 @@ namespace AdofaiSimHand.Core.Runtime
             {
                 RealPlayerStats.ExtraUnmatchedCount++;
                 return new CoachMatchFeedback { Matched = false, PlayerKey = pressedKey, PlayerHand = playerHand };
+            }
+
+            if (_plan.Hits[bestIdx].ChordGroupId == firstChordGroup && handChordIdx >= 0 && !_matchedHits[handChordIdx])
+            {
+                bestIdx = handChordIdx;
             }
 
             int skipped = 0;

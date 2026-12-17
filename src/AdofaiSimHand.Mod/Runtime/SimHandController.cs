@@ -44,6 +44,10 @@ namespace AdofaiSimHand.Mod.Runtime
         private bool _blockAutoReenterUntilStateLeavesPlayerControl;
         private bool _loggedInfeasibleBlockThisRun;
         private int _lastAutoStepFrame = -1;
+        private int _lastEmergencyStopFrame = -1;
+        private float _nextStuckReleaseRetryUnscaled;
+        private int _stuckReleaseAutoRetriesRemaining;
+        private const int MaxStuckReleaseAutoRetries = 5;
         private double _lastRawProjectedClock = double.NaN;
         private double _lastStepClock = double.NaN;
         private readonly List<PendingHoldRelease> _pendingMandatoryHoldReleases = new List<PendingHoldRelease>(8);
@@ -51,6 +55,37 @@ namespace AdofaiSimHand.Mod.Runtime
         private readonly Queue<string> _runTimingTail = new Queue<string>(256);
         private int _runTimingTotalEvents;
         private const int MaxTailTimingEvents = 240;
+        private static readonly System.Reflection.MethodInfo PlayerHoldMarginGetter =
+            AccessTools.PropertyGetter(typeof(scrPlayer), "_holdMargin");
+
+        private static double GetRequiredHoldMargin(scrController ctrl)
+        {
+            try
+            {
+                var p1 = ctrl?.playerOne;
+                if (p1 != null && PlayerHoldMarginGetter != null)
+                {
+                    object val = PlayerHoldMarginGetter.Invoke(p1, null);
+                    if (val is double d && d > 0.0 && d < 1.0)
+                        return d;
+                }
+            }
+            catch { }
+            return 0.995;
+        }
+
+        private static bool ShouldDeferMandatoryHoldRelease(scrController ctrl, int holdTileIndex, double targetRelease1xSec, double planetSong1x)
+        {
+            var currF = ctrl?.currFloor;
+            if (currF == null || currF.seqID != holdTileIndex || currF.holdLength < 0)
+                return false;
+            // Safety timeout: never hang forever past +25ms if holdCompletion stalls
+            if (planetSong1x >= targetRelease1xSec + 0.025)
+                return false;
+            double reqMargin = GetRequiredHoldMargin(ctrl);
+            double threshold = Math.Min(0.9995, reqMargin + 0.0005);
+            return currF.holdCompletion < threshold;
+        }
 
         private void AppendTimingEvent(string line)
         {
@@ -67,7 +102,26 @@ namespace AdofaiSimHand.Mod.Runtime
             public double PlannedTimeSec;
             public int SlotIndex;
             public int TileIndex;
+            public int ActionIndex;
             public string KeyLabel;
+            public HandSide Hand;
+        }
+
+        private struct PendingSendInputItem
+        {
+            public VirtualKeyCode Key;
+            public bool IsDown;
+            public int SlotIndex;
+            public int TileIndex;
+            public int ActionIndex;
+            public string KeyLabel;
+            public HandSide Hand;
+            public double TargetTime1xSec;
+            public double PlannedTimeSec;
+            public bool IsMandatoryHold;
+            public bool IsDeferredHoldRelease;
+            public double DeferredPlanetSong1x;
+            public float DeferredHoldCompletion;
         }
 
         private static int GetCurrentStandingSeq(scrController ctrl)
@@ -218,6 +272,37 @@ namespace AdofaiSimHand.Mod.Runtime
             _hud?.ApplyLayout(_activeLayout);
         }
 
+        private bool ReleaseAllRuntimeInputs(double clockSec, bool invalidateScheduler)
+        {
+            ResetClockTracking();
+            SafeInternalDriver.ReleaseAllHeld(clockSec);
+            bool allSendReleased = _sendInputDriver.ReleaseAllHeldKeys();
+            if (!allSendReleased)
+                ArmStuckReleaseRetry();
+            _jrpAdapter?.ReleaseAll();
+            _standaloneKvAdapter?.ReleaseAll();
+            _hud?.ReleaseAllVisualHeld();
+            if (invalidateScheduler)
+                _scheduler.InvalidateAndReleaseAll(clockSec);
+            return allSendReleased;
+        }
+
+        private bool ReseekCurrentPlanSafely(int targetTileSeq, double clockSec)
+        {
+            bool allReleased = ReleaseAllRuntimeInputs(clockSec, invalidateScheduler: false);
+            var seek = _scheduler.SeekToTile(targetTileSeq, clockSec);
+            _wasInsideHoldCheckpoint = seek.CheckpointInsideActiveHold;
+            if (_wasInsideHoldCheckpoint)
+            {
+                SafeInternalDriver.SetActive(false);
+                _sendInputDriver.DisarmForPause();
+            }
+            UpdateWarningMessage();
+            if (!allReleased || _sendInputDriver.HasUnconfirmedReleasedKeys)
+                _activeWarning = _sendInputDriver.TripReason;
+            return allReleased && !_wasInsideHoldCheckpoint && !_sendInputDriver.HasUnconfirmedReleasedKeys;
+        }
+
         public void InvalidateAndRebuildPlan(bool forceReplan = false)
         {
             // Late-bind mods loaded alphabetically after AdofaiSimHand (JipperResourcePack)
@@ -229,37 +314,111 @@ namespace AdofaiSimHand.Mod.Runtime
             var ctx = LiveChartExtractor.TryExtractCurrent(Main.Settings);
             if (ctx == null)
             {
+                ReleaseAllRuntimeInputs(GetSafeProjectedClock(), invalidateScheduler: true);
+                SafeInternalDriver.SetActive(false);
                 _currentContext = null;
                 _currentPlan = null;
-                _activeWarning = "等待关卡时间轴初始化完成...";
+                _wasInsideHoldCheckpoint = false;
+                _activeWarning = _sendInputDriver.HasUnconfirmedReleasedKeys
+                    ? _sendInputDriver.TripReason
+                    : "等待关卡时间轴初始化完成...";
                 return;
             }
             _currentContext = ctx;
-            _currentChartOverrides = ModSettings.LoadChartOverrides(Main.ModDir, ctx.Timeline.ChartFingerprint);
+            string legacyFp = ChartTimeline.ComputeLegacyV1Fingerprint(ctx.Timeline.Tiles, ctx.Timeline.BaseBpm);
+            _currentChartOverrides = ModSettings.LoadChartOverrides(Main.ModDir, ctx.Timeline.ChartFingerprint, legacyFp);
 
             var plannerSettings = Main.Settings.BuildPlannerSettings(ctx.CurrentPlaybackSpeed, _currentChartOverrides);
-            _currentPlan = _planner.Plan(ctx.Timeline, _activeLayout, plannerSettings, ctx.GameRules, ctx.KeyBudgetConfig);
+            try
+            {
+                _currentPlan = _planner.Plan(ctx.Timeline, _activeLayout, plannerSettings, ctx.GameRules, ctx.KeyBudgetConfig);
+            }
+            catch (Exception ex)
+            {
+                ReleaseAllRuntimeInputs(GetSafeProjectedClock(), invalidateScheduler: true);
+                SafeInternalDriver.SetActive(false);
+                _currentPlan = null;
+                _wasInsideHoldCheckpoint = false;
+                _activeWarning = _sendInputDriver.HasUnconfirmedReleasedKeys
+                    ? _sendInputDriver.TripReason
+                    : ("指法规划异常，已禁止自动执行: " + ex.Message);
+                Main.LogWarning("[SimHand] Planner failed during InvalidateAndRebuildPlan: " + ex);
+                return;
+            }
             _scheduler.MaxLateDispatchMs = Main.Settings.MaxLateDispatchMs;
             _scheduler.RewindDetectionEpsilonSec = 0.050;
 
-            ResetClockTracking();
+            bool allReleased = ReleaseAllRuntimeInputs(GetSafeProjectedClock(), invalidateScheduler: false);
+
             int startSeq = GetNextHitTileSeq(ADOBase.controller);
             double nowProj = LiveChartExtractor.GetCurrentProjectedClockSec(ctx.CurrentPlaybackSpeed);
             var seek = _scheduler.LoadPlan(_currentPlan, startSeq, nowProj);
             _wasInsideHoldCheckpoint = seek.CheckpointInsideActiveHold;
+            if (_wasInsideHoldCheckpoint)
+            {
+                SafeInternalDriver.SetActive(false);
+                _sendInputDriver.DisarmForPause();
+            }
             _coachMatcher.Reset(_currentPlan, _activeLayout, startSeq);
             _hud?.ResetCounts();
 
             UpdateWarningMessage();
+            if (!allReleased || _sendInputDriver.HasUnconfirmedReleasedKeys)
+                _activeWarning = _sendInputDriver.TripReason;
+        }
+
+        public bool TryApplyChartOverrides(List<TileOverrideRule> candidateRules, out string statusMessage)
+        {
+            if (_currentContext == null)
+            {
+                statusMessage = "当前未加载关卡，无法保存覆写。";
+                return false;
+            }
+
+            var safeRules = candidateRules != null
+                ? new List<TileOverrideRule>(candidateRules)
+                : new List<TileOverrideRule>();
+
+            RefreshActiveLayout();
+            var trialSettings = Main.Settings.BuildPlannerSettings(_currentContext.CurrentPlaybackSpeed, safeRules);
+            FingeringPlan trialPlan;
+            try
+            {
+                trialPlan = _planner.Plan(_currentContext.Timeline, _activeLayout, trialSettings, _currentContext.GameRules, _currentContext.KeyBudgetConfig);
+            }
+            catch (Exception ex)
+            {
+                statusMessage = "覆写试算失败（未写入磁盘）: " + ex.Message;
+                Main.LogWarning("[SimHand] Rejecting chart override before save: " + ex);
+                return false;
+            }
+
+            // Trial plan succeeded without throwing -> now safe to persist to disk and rebuild runtime state!
+            _currentChartOverrides = safeRules;
+            ModSettings.SaveChartOverrides(Main.ModDir, _currentContext.Timeline.ChartFingerprint, _currentChartOverrides);
+            InvalidateAndRebuildPlan(forceReplan: false);
+
+            if (!trialPlan.CanAutoExecute)
+            {
+                string firstDiag = trialPlan.Diagnostics.Count > 0 ? trialPlan.Diagnostics[0].Message : "存在配置或物理冲突";
+                statusMessage = $"覆写已保存，但产生 {trialPlan.Diagnostics.Count} 处冲突（已禁止自动执行）：{firstDiag}";
+            }
+            else
+            {
+                statusMessage = $"覆写已验证并生效（共 {_currentChartOverrides.Count} 条规则）。";
+            }
+            return true;
         }
 
         public void SaveCurrentChartOverridesAndRebuild()
         {
-            if (_currentContext != null)
-            {
-                ModSettings.SaveChartOverrides(Main.ModDir, _currentContext.Timeline.ChartFingerprint, _currentChartOverrides);
-            }
-            InvalidateAndRebuildPlan(forceReplan: false);
+            TryApplyChartOverrides(_currentChartOverrides, out _);
+        }
+
+        private void ArmStuckReleaseRetry()
+        {
+            _stuckReleaseAutoRetriesRemaining = MaxStuckReleaseAutoRetries;
+            _nextStuckReleaseRetryUnscaled = Time.unscaledTime + 0.25f;
         }
 
         public void EmergencyStopAll(string reason)
@@ -269,10 +428,34 @@ namespace AdofaiSimHand.Mod.Runtime
             SafeInternalDriver.ReleaseAllHeld(GetSafeProjectedClock());
             SafeInternalDriver.SetActive(false);
             _sendInputDriver.DisarmAndReleaseAll(reason);
+            if (_sendInputDriver.HasUnconfirmedReleasedKeys)
+            {
+                _activeWarning = _sendInputDriver.TripReason;
+                ArmStuckReleaseRetry();
+            }
             _jrpAdapter?.ReleaseAll();
             _standaloneKvAdapter?.ReleaseAll();
+            _hud?.ReleaseAllVisualHeld();
             _scheduler.InvalidateAndReleaseAll(GetSafeProjectedClock());
             Main.Log("[SimHand] EmergencyStopAll: " + reason);
+        }
+
+        public void TriggerEmergencyStopFromHotkey()
+        {
+            if (_lastEmergencyStopFrame == Time.frameCount)
+                return;
+            _lastEmergencyStopFrame = Time.frameCount;
+
+            ModSettingsGui.CancelKeyCapture();
+            const string stopMsg = "用户触发急停热键，已释放全部按键并切回纯提示。";
+            EmergencyStopAll(stopMsg);
+            if (Main.Settings.RunMode == SimHandRunMode.SafeInternal || Main.Settings.RunMode == SimHandRunMode.HardwareSendInput)
+            {
+                Main.Settings.RunMode = SimHandRunMode.CoachOverlayOnly;
+                Main.Settings.Save(Main.ModDir);
+                InvalidateAndRebuildPlan(forceReplan: false);
+                _activeWarning = _sendInputDriver.HasUnconfirmedReleasedKeys ? _sendInputDriver.TripReason : stopMsg;
+            }
         }
 
         public string ExportCurrentPlan(string format)
@@ -300,11 +483,18 @@ namespace AdofaiSimHand.Mod.Runtime
                                           && GetEffectiveMode() == SimHandRunMode.HardwareSendInput;
                 // SendInput MUST stop immediately on focus loss and NEVER auto-resume when focus returns!
                 _sendInputDriver.OnFocusLost();
+                _hud?.ReleaseAllVisualHeld();
+                if (_sendInputDriver.HasUnconfirmedReleasedKeys)
+                    ArmStuckReleaseRetry();
+
                 if (wasActiveSendInput)
                 {
                     Main.Settings.RunMode = SimHandRunMode.CoachOverlayOnly;
-                    _activeWarning = "窗口失焦：SendInput 已停止并切回纯提示模式（切回焦点不会自动续发）。";
-                    RefreshActiveLayout();
+                    Main.Settings.Save(Main.ModDir);
+                    InvalidateAndRebuildPlan(forceReplan: false);
+                    _activeWarning = _sendInputDriver.HasUnconfirmedReleasedKeys
+                        ? _sendInputDriver.TripReason
+                        : "窗口失焦：SendInput 已停止并切回纯提示模式（切回焦点不会自动续发）。";
                 }
             }
         }
@@ -313,6 +503,24 @@ namespace AdofaiSimHand.Mod.Runtime
         {
             HandleHotkeys();
             SafeInternalDriver.BeginFrame();
+
+            // Limited automatic retry for any OS keys whose Win32 SendInput KEYUP previously failed
+            if (_sendInputDriver.HasUnconfirmedReleasedKeys)
+            {
+                _activeWarning = _sendInputDriver.TripReason;
+                if (_stuckReleaseAutoRetriesRemaining > 0 &&
+                    Time.unscaledTime >= _nextStuckReleaseRetryUnscaled &&
+                    _sendInputDriver.IsAdofaiForeground())
+                {
+                    _stuckReleaseAutoRetriesRemaining--;
+                    _nextStuckReleaseRetryUnscaled = Time.unscaledTime + 0.25f;
+                    if (_sendInputDriver.ReleaseAllHeldKeys(1))
+                    {
+                        _activeWarning = "此前未确认释放的按键已完成补发松键（请手动重新开启自动模式）。";
+                        _hud?.ReleaseAllVisualHeld();
+                    }
+                }
+            }
 
             var ctrl = ADOBase.controller;
             var cond = ADOBase.conductor;
@@ -367,34 +575,42 @@ namespace AdofaiSimHand.Mod.Runtime
                     ResetClockTracking();
                     SafeInternalDriver.ReleaseAllHeld(GetSafeProjectedClock());
                     _sendInputDriver.DisarmForPause();
+                    if (_sendInputDriver.HasUnconfirmedReleasedKeys)
+                        ArmStuckReleaseRetry();
                     _jrpAdapter?.ReleaseAll();
                     _standaloneKvAdapter?.ReleaseAll();
+                    _hud?.ReleaseAllVisualHeld();
                     _scheduler.InvalidateAndReleaseAll(GetSafeProjectedClock());
                 }
                 else if (_isPlayingLevel && inPlayerControl && _currentPlan != null)
                 {
                     // Resume safely from current planet's TRUE next tile cursor
-                    ResetClockTracking();
                     int seq = GetNextHitTileSeq(ctrl);
                     double clock = GetSafeProjectedClock();
-                    var seek = _scheduler.SeekToTile(seq, clock);
-                    _wasInsideHoldCheckpoint = seek.CheckpointInsideActiveHold;
-                    if (GetEffectiveMode() == SimHandRunMode.HardwareSendInput && !_sendInputDriver.IsTripped)
+                    bool canResumeAuto = ReseekCurrentPlanSafely(seq, clock);
+                    if (canResumeAuto && GetEffectiveMode() == SimHandRunMode.HardwareSendInput && !_sendInputDriver.IsTripped)
                         _sendInputDriver.Arm();
                 }
             }
 
-            SimHandRunMode mode = GetEffectiveMode();
             double speed = LiveChartExtractor.GetCurrentPlaybackSpeed();
             double projectedClock = LiveChartExtractor.GetCurrentProjectedClockSec(speed);
+            SimHandRunMode mode = GetEffectiveMode();
 
             if (_isPlayingLevel && inPlayerControl && !paused && cond.hasSongStarted && _currentPlan != null)
             {
                 // Check if playback speed changed dynamically (e.g., practice speed changed without scene reload)
                 if (Math.Abs(speed - _currentPlan.PlaybackSpeed) > 0.01)
+                {
                     InvalidateAndRebuildPlan(forceReplan: false);
+                    mode = GetEffectiveMode();
+                }
 
-                if (mode == SimHandRunMode.CoachOverlayOnly)
+                if (_currentPlan == null)
+                {
+                    SafeInternalDriver.SetActive(false);
+                }
+                else if (mode == SimHandRunMode.CoachOverlayOnly)
                 {
                     SafeInternalDriver.SetActive(false);
                     _coachMatcher.ObserveTimelineClock(projectedClock);
@@ -448,7 +664,20 @@ namespace AdofaiSimHand.Mod.Runtime
             SafeInternalDriver.BeginFrame();
             double speed = LiveChartExtractor.GetCurrentPlaybackSpeed();
             if (Math.Abs(speed - _currentPlan.PlaybackSpeed) > 0.01)
+            {
                 InvalidateAndRebuildPlan(forceReplan: false);
+                if (_currentPlan == null)
+                {
+                    SafeInternalDriver.SetActive(false);
+                    return;
+                }
+                mode = GetEffectiveMode();
+                if (mode != SimHandRunMode.SafeInternal && mode != SimHandRunMode.HardwareSendInput)
+                {
+                    SafeInternalDriver.SetActive(false);
+                    return;
+                }
+            }
 
             double projectedClock = LiveChartExtractor.GetCurrentProjectedClockSec(speed);
             StepAutoDemo(mode, projectedClock);
@@ -474,8 +703,16 @@ namespace AdofaiSimHand.Mod.Runtime
 
             bool useSafeInternal = mode == SimHandRunMode.SafeInternal;
             SafeInternalDriver.SetActive(useSafeInternal);
-            if (!useSafeInternal && !_sendInputDriver.IsArmed && !_sendInputDriver.IsTripped && _sendInputDriver.IsAdofaiForeground())
-                _sendInputDriver.Arm();
+            if (!useSafeInternal)
+            {
+                if (_sendInputDriver.HasUnconfirmedReleasedKeys)
+                {
+                    _activeWarning = _sendInputDriver.TripReason;
+                    return;
+                }
+                if (!_sendInputDriver.IsArmed && !_sendInputDriver.IsTripped && _sendInputDriver.IsAdofaiForeground())
+                    _sendInputDriver.Arm();
+            }
 
             // In Sync Input mode or HardwareSendInput, round to nearest frame (+0.5 * dt) so frame discretization centers around 0 ms
             // instead of always lagging late. In Async SafeInternal mode, exact sub-frame ticks are stamped so step at exact live projectedClock.
@@ -492,45 +729,69 @@ namespace AdofaiSimHand.Mod.Runtime
             {
                 int reseekSeq = GetNextHitTileSeq(ADOBase.controller);
                 AppendTimingEvent($"[REWIND] PrevProj={_lastRawProjectedClock * 1000:F1}ms NewProj={projectedClock * 1000:F1}ms -> Reseek Tile#{reseekSeq}");
-                ResetClockTracking();
-                SafeInternalDriver.ReleaseAllHeld(projectedClock);
-                _sendInputDriver.ReleaseAllHeldKeys();
-                _jrpAdapter?.ReleaseAll();
-                _standaloneKvAdapter?.ReleaseAll();
-                _scheduler.SeekToTile(reseekSeq, projectedClock);
+                bool canContinueAuto = ReseekCurrentPlanSafely(reseekSeq, projectedClock);
+                _lastRawProjectedClock = projectedClock;
+                if (!canContinueAuto)
+                    return;
             }
             _lastRawProjectedClock = projectedClock;
 
-            double rawStepClock = (useSafeInternal && asyncActive)
-                ? projectedClock
-                : projectedClock + Math.Min(0.010, 0.5 * Time.unscaledDeltaTime);
+            double leadSec = (useSafeInternal && asyncActive)
+                ? 0.0
+                : Math.Min(0.010, 0.5 * Time.unscaledDeltaTime);
+            double rawStepClock = projectedClock + leadSec;
             double stepClock = double.IsNaN(_lastStepClock) ? rawStepClock : Math.Max(_lastStepClock, rawStepClock);
             _lastStepClock = stepClock;
+            double effectiveLeadMs = Math.Max(0.0, (stepClock - projectedClock) * 1000.0);
 
-            var sendBatch = !useSafeInternal ? new List<(VirtualKeyCode, bool)>(8) : null;
+            var sendItems = !useSafeInternal ? new List<PendingSendInputItem>(8) : null;
             float minFlashSec = (float)(Main.Settings.MinVisualFlashMs / 1000.0);
 
             // Flush any mandatory hold releases that waited 1 frame for scrPlanet.Update() to update currFloor.holdCompletion >= _holdMargin!
             if (_pendingMandatoryHoldReleases.Count > 0)
             {
                 double planetSong1x = ADOBase.conductor != null ? ADOBase.conductor.songposition_minusi : LiveChartExtractor.GetLiveSongPosition1xSec();
-                var currF = ADOBase.controller != null ? ADOBase.controller.currFloor : null;
+                var ctrl = ADOBase.controller;
+                var currF = ctrl != null ? ctrl.currFloor : null;
 
                 for (int i = _pendingMandatoryHoldReleases.Count - 1; i >= 0; i--)
                 {
                     var pr = _pendingMandatoryHoldReleases[i];
-                    bool stillWaitingOnThisHold = currF != null && currF.seqID == pr.TileIndex && currF.holdLength >= 0
-                                                  && currF.holdCompletion < 0.95f && planetSong1x < pr.TargetTime1xSec - 0.002;
-                    if (!stillWaitingOnThisHold)
+                    if (!ShouldDeferMandatoryHoldRelease(ctrl, pr.TileIndex, pr.TargetTime1xSec, planetSong1x))
                     {
                         _pendingMandatoryHoldReleases.RemoveAt(i);
-                        DispatchReleaseEvent(useSafeInternal, pr.PhysicalKey, pr.TargetTime1xSec, pr.PlannedTimeSec, projectedClock, pr.SlotIndex, minFlashSec, sendBatch);
-                        AppendTimingEvent($"[HOLD-UP] Tile#{pr.TileIndex} Key={pr.KeyLabel} Plan1x={pr.TargetTime1xSec * 1000:F2}ms PlanetSong1x={planetSong1x * 1000:F2}ms Comp={(currF != null ? currF.holdCompletion : -1f):F2}");
+                        float compVal = currF != null ? currF.holdCompletion : -1f;
+                        if (useSafeInternal)
+                        {
+                            DispatchSafeInternalRelease(pr.PhysicalKey, pr.TargetTime1xSec, pr.PlannedTimeSec, projectedClock, pr.SlotIndex, minFlashSec);
+                            AppendTimingEvent($"[HOLD-UP] Tile#{pr.TileIndex} Key={pr.KeyLabel} Plan1x={pr.TargetTime1xSec * 1000:F2}ms PlanetSong1x={planetSong1x * 1000:F2}ms Comp={compVal:F3}");
+                        }
+                        else
+                        {
+                            sendItems.Add(new PendingSendInputItem
+                            {
+                                Key = pr.PhysicalKey,
+                                IsDown = false,
+                                SlotIndex = pr.SlotIndex,
+                                TileIndex = pr.TileIndex,
+                                ActionIndex = pr.ActionIndex,
+                                KeyLabel = pr.KeyLabel,
+                                Hand = pr.Hand,
+                                TargetTime1xSec = pr.TargetTime1xSec,
+                                PlannedTimeSec = pr.PlannedTimeSec,
+                                IsMandatoryHold = true,
+                                IsDeferredHoldRelease = true,
+                                DeferredPlanetSong1x = planetSong1x,
+                                DeferredHoldCompletion = compVal
+                            });
+                        }
                     }
                 }
             }
 
-            var dueEvents = _scheduler.Step(stepClock, enforceAutoExecutableGate: true);
+            // Pass lead-compensated stepClock for due check, and UNCOMPENSATED projectedClock as actualClockSec so
+            // DispatchedTimeSec & MaxLateDispatchMs strictly reflect real song clock without hiding lead bias!
+            var dueEvents = _scheduler.Step(stepClock, enforceAutoExecutableGate: true, actualClockSec: projectedClock);
 
             foreach (var ev in dueEvents)
             {
@@ -543,14 +804,46 @@ namespace AdofaiSimHand.Mod.Runtime
                 bool pressed = ev.SourceEvent.Kind == ScheduledKeyEventKind.KeyDown;
                 var vk = ev.SourceEvent.PhysicalKey;
 
-                // For mandatory Hold KeyUp, ensure scrPlanet.Update() has already advanced THIS hold tile's holdCompletion
-                // (prevents 1-frame-early premature release death in UpdateHoldBehavior; never delays if planet already moved to next hold!).
+                // If a new KeyDown reuses a key whose mandatory hold release is still queued, force-flush that release FIRST
+                // so KeyUp can never fire AFTER the new KeyDown!
+                if (pressed && _pendingMandatoryHoldReleases.Count > 0)
+                {
+                    for (int i = _pendingMandatoryHoldReleases.Count - 1; i >= 0; i--)
+                    {
+                        if (_pendingMandatoryHoldReleases[i].PhysicalKey == vk)
+                        {
+                            var pr = _pendingMandatoryHoldReleases[i];
+                            _pendingMandatoryHoldReleases.RemoveAt(i);
+                            if (useSafeInternal)
+                            {
+                                DispatchSafeInternalRelease(pr.PhysicalKey, pr.TargetTime1xSec, pr.PlannedTimeSec, projectedClock, pr.SlotIndex, minFlashSec);
+                            }
+                            else
+                            {
+                                sendItems.Add(new PendingSendInputItem
+                                {
+                                    Key = pr.PhysicalKey,
+                                    IsDown = false,
+                                    SlotIndex = pr.SlotIndex,
+                                    TileIndex = pr.TileIndex,
+                                    ActionIndex = pr.ActionIndex,
+                                    KeyLabel = pr.KeyLabel,
+                                    Hand = pr.Hand,
+                                    TargetTime1xSec = pr.TargetTime1xSec,
+                                    PlannedTimeSec = pr.PlannedTimeSec,
+                                    IsMandatoryHold = true
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // For mandatory Hold KeyUp, ensure scrPlanet.Update() has already advanced THIS hold tile's holdCompletion >= _holdMargin
+                // (prevents premature release death in UpdateHoldBehavior, especially on long holds where _holdMargin > 0.95!).
                 if (!pressed && ev.SourceEvent.IsMandatoryHold)
                 {
                     double planetSong1x = ADOBase.conductor != null ? ADOBase.conductor.songposition_minusi : LiveChartExtractor.GetLiveSongPosition1xSec();
-                    var currF = ADOBase.controller != null ? ADOBase.controller.currFloor : null;
-                    if (currF != null && currF.seqID == ev.SourceEvent.TileIndex && currF.holdLength >= 0
-                        && currF.holdCompletion < 0.95f && planetSong1x < ev.SourceEvent.TargetTime1xSec - 0.002)
+                    if (ShouldDeferMandatoryHoldRelease(ADOBase.controller, ev.SourceEvent.TileIndex, ev.SourceEvent.TargetTime1xSec, planetSong1x))
                     {
                         _pendingMandatoryHoldReleases.Add(new PendingHoldRelease
                         {
@@ -559,7 +852,9 @@ namespace AdofaiSimHand.Mod.Runtime
                             PlannedTimeSec = ev.PlannedTimeSec,
                             SlotIndex = ev.SourceEvent.SlotIndex,
                             TileIndex = ev.SourceEvent.TileIndex,
-                            KeyLabel = ev.SourceEvent.KeyLabel
+                            ActionIndex = ev.SourceEvent.ActionIndex,
+                            KeyLabel = ev.SourceEvent.KeyLabel,
+                            Hand = ev.SourceEvent.Hand
                         });
                         continue;
                     }
@@ -579,67 +874,104 @@ namespace AdofaiSimHand.Mod.Runtime
                         }
                         if (Main.Settings.EnableStandaloneKeyViewerBridge)
                             _standaloneKvAdapter?.OnVirtualKeyEdge(vk, true);
+
+                        double liveSong1x = LiveChartExtractor.GetLiveSongPosition1xSec();
+                        double err1xMs = (liveSong1x - ev.SourceEvent.TargetTime1xSec) * 1000.0;
+                        string leadInfo = effectiveLeadMs > 0.01 ? $" Lead={effectiveLeadMs:F2}ms" : "";
+                        string extra = (asyncActive && _runTimingTotalEvents < 12) ? $" | {SafeInternalDriver.LastEnqueueDebugInfo}" : "";
+                        AppendTimingEvent($"[DOWN] Tile#{ev.SourceEvent.TileIndex} Key={ev.SourceEvent.KeyLabel}({ev.SourceEvent.Hand}) Plan1x={ev.SourceEvent.TargetTime1xSec * 1000:F2}ms Live1x={liveSong1x * 1000:F2}ms Diff={err1xMs:+0.00;-0.00}ms{leadInfo} Hold={ev.SourceEvent.IsMandatoryHold} Mode={mode}{extra}");
                     }
                     else
                     {
-                        DispatchReleaseEvent(true, vk, ev.SourceEvent.TargetTime1xSec, ev.PlannedTimeSec, projectedClock, ev.SourceEvent.SlotIndex, minFlashSec, null);
+                        DispatchSafeInternalRelease(vk, ev.SourceEvent.TargetTime1xSec, ev.PlannedTimeSec, projectedClock, ev.SourceEvent.SlotIndex, minFlashSec);
                     }
                 }
                 else
                 {
-                    if (pressed)
+                    // Defer accounting, HUD lighting, and [DOWN] logging until Win32 SendInput confirms actual delivery!
+                    sendItems.Add(new PendingSendInputItem
                     {
-                        sendBatch.Add((vk, true));
-                        _coachMatcher.RecordSimulatedPress();
-                        _hud?.NotifyKeyEdge(ev.SourceEvent.SlotIndex, true, minFlashSec, Main.Settings.EnableHudRain);
-                    }
-                    else
-                    {
-                        DispatchReleaseEvent(false, vk, ev.SourceEvent.TargetTime1xSec, ev.PlannedTimeSec, projectedClock, ev.SourceEvent.SlotIndex, minFlashSec, sendBatch);
-                    }
-                }
-
-                if (pressed)
-                {
-                    double liveSong1x = LiveChartExtractor.GetLiveSongPosition1xSec();
-                    double err1xMs = (liveSong1x - ev.SourceEvent.TargetTime1xSec) * 1000.0;
-                    string extra = (useSafeInternal && asyncActive && _runTimingTotalEvents < 12) ? $" | {SafeInternalDriver.LastEnqueueDebugInfo}" : "";
-                    AppendTimingEvent($"[DOWN] Tile#{ev.SourceEvent.TileIndex} Key={ev.SourceEvent.KeyLabel}({ev.SourceEvent.Hand}) Plan1x={ev.SourceEvent.TargetTime1xSec * 1000:F2}ms Live1x={liveSong1x * 1000:F2}ms Diff={err1xMs:+0.00;-0.00}ms Hold={ev.SourceEvent.IsMandatoryHold} Mode={mode}{extra}");
+                        Key = vk,
+                        IsDown = pressed,
+                        SlotIndex = ev.SourceEvent.SlotIndex,
+                        TileIndex = ev.SourceEvent.TileIndex,
+                        ActionIndex = ev.SourceEvent.ActionIndex,
+                        KeyLabel = ev.SourceEvent.KeyLabel,
+                        Hand = ev.SourceEvent.Hand,
+                        TargetTime1xSec = ev.SourceEvent.TargetTime1xSec,
+                        PlannedTimeSec = ev.PlannedTimeSec,
+                        IsMandatoryHold = ev.SourceEvent.IsMandatoryHold
+                    });
                 }
             }
 
-            if (sendBatch != null && sendBatch.Count > 0)
+            if (sendItems != null && sendItems.Count > 0)
             {
+                var sendBatch = new List<(VirtualKeyCode, bool)>(sendItems.Count);
+                for (int i = 0; i < sendItems.Count; i++)
+                    sendBatch.Add((sendItems[i].Key, sendItems[i].IsDown));
+
                 var res = _sendInputDriver.DispatchBatch(sendBatch);
+                int sentCount = (int)Math.Min(res.Sent, (uint)sendItems.Count);
+                double liveSong1x = LiveChartExtractor.GetLiveSongPosition1xSec();
+                string leadInfo = effectiveLeadMs > 0.01 ? $" Lead={effectiveLeadMs:F2}ms" : "";
+
+                // Account ONLY the exact prefix actually accepted by Win32 SendInput!
+                for (int i = 0; i < sentCount; i++)
+                {
+                    var item = sendItems[i];
+                    _hud?.NotifyKeyEdge(item.SlotIndex, item.IsDown, minFlashSec, Main.Settings.EnableHudRain);
+                    if (item.IsDown)
+                    {
+                        _coachMatcher.RecordSimulatedPress();
+                        double err1xMs = (liveSong1x - item.TargetTime1xSec) * 1000.0;
+                        AppendTimingEvent($"[DOWN] Tile#{item.TileIndex} Key={item.KeyLabel}({item.Hand}) Plan1x={item.TargetTime1xSec * 1000:F2}ms Live1x={liveSong1x * 1000:F2}ms Diff={err1xMs:+0.00;-0.00}ms{leadInfo} Hold={item.IsMandatoryHold} Mode={mode} Sent={i + 1}/{sendItems.Count}");
+                    }
+                    else if (item.IsDeferredHoldRelease)
+                    {
+                        AppendTimingEvent($"[HOLD-UP] Tile#{item.TileIndex} Key={item.KeyLabel} Plan1x={item.TargetTime1xSec * 1000:F2}ms PlanetSong1x={item.DeferredPlanetSong1x * 1000:F2}ms Comp={item.DeferredHoldCompletion:F3}");
+                    }
+                }
+
+                // Mark any rejected/unsent items as SendFailed in scheduler & timing log (never over-report!)
+                for (int i = sentCount; i < sendItems.Count; i++)
+                {
+                    var item = sendItems[i];
+                    _scheduler.MarkSendFailed(item.ActionIndex, item.IsDown);
+                    string kindStr = item.IsDown ? "KeyDown" : "KeyUp";
+                    AppendTimingEvent($"[SEND-REJECTED] Tile#{item.TileIndex} {kindStr} Key={item.KeyLabel}({item.Hand}) Plan1x={item.TargetTime1xSec * 1000:F2}ms TempPause={res.IsTemporaryPause} Reason={res.FailureReason}");
+                }
+
                 if (!res.Succeeded)
                 {
                     _activeWarning = res.FailureReason;
-                    AppendTimingEvent($"[SEND-ERR] TempPause={res.IsTemporaryPause} Reason={res.FailureReason}");
+                    _hud?.ReleaseAllVisualHeld();
+                    AppendTimingEvent($"[SEND-ERR] Sent={sentCount}/{sendItems.Count} TempPause={res.IsTemporaryPause} Reason={res.FailureReason}");
+                    if (_sendInputDriver.HasUnconfirmedReleasedKeys)
+                        ArmStuckReleaseRetry();
+
                     if (!res.IsTemporaryPause)
+                    {
                         Main.Settings.RunMode = SimHandRunMode.CoachOverlayOnly;
+                        Main.Settings.Save(Main.ModDir);
+                        InvalidateAndRebuildPlan(forceReplan: false);
+                        _activeWarning = _sendInputDriver.HasUnconfirmedReleasedKeys ? _sendInputDriver.TripReason : res.FailureReason;
+                    }
                 }
             }
         }
 
-        private void DispatchReleaseEvent(bool useSafeInternal, VirtualKeyCode vk, double targetTime1xSec, double plannedTimeSec, double projectedClock, int slotIndex, float minFlashSec, List<(VirtualKeyCode, bool)> sendBatch)
+        private void DispatchSafeInternalRelease(VirtualKeyCode vk, double targetTime1xSec, double plannedTimeSec, double projectedClock, int slotIndex, float minFlashSec)
         {
-            if (useSafeInternal)
+            SafeInternalDriver.EmitRelease(vk, targetTime1xSec, plannedTimeSec, projectedClock);
+            _hud?.NotifyKeyEdge(slotIndex, false, minFlashSec, Main.Settings.EnableHudRain);
+            if (Main.Settings.EnableJipperResourcePackBridge)
             {
-                SafeInternalDriver.EmitRelease(vk, targetTime1xSec, plannedTimeSec, projectedClock);
-                _hud?.NotifyKeyEdge(slotIndex, false, minFlashSec, Main.Settings.EnableHudRain);
-                if (Main.Settings.EnableJipperResourcePackBridge)
-                {
-                    _jrpAdapter?.EnsureBound();
-                    _jrpAdapter?.OnVirtualKeyEdge(vk, false);
-                }
-                if (Main.Settings.EnableStandaloneKeyViewerBridge)
-                    _standaloneKvAdapter?.OnVirtualKeyEdge(vk, false);
+                _jrpAdapter?.EnsureBound();
+                _jrpAdapter?.OnVirtualKeyEdge(vk, false);
             }
-            else
-            {
-                sendBatch?.Add((vk, false));
-                _hud?.NotifyKeyEdge(slotIndex, false, minFlashSec, Main.Settings.EnableHudRain);
-            }
+            if (Main.Settings.EnableStandaloneKeyViewerBridge)
+                _standaloneKvAdapter?.OnVirtualKeyEdge(vk, false);
         }
 
         private void PollRealPlayerKeysForCoach(double projectedClock)
@@ -669,16 +1001,18 @@ namespace AdofaiSimHand.Mod.Runtime
 
         private void HandleHotkeys()
         {
-            bool ctrlShift = (UnityEngine.Input.GetKey(KeyCode.LeftControl) || UnityEngine.Input.GetKey(KeyCode.RightControl))
-                          && (UnityEngine.Input.GetKey(KeyCode.LeftShift) || UnityEngine.Input.GetKey(KeyCode.RightShift));
-
+            // Emergency stop ALWAYS takes precedence — even during 16K key-capture mode!
             if (Main.Settings.HotkeyEmergencyStop != KeyCode.None && UnityEngine.Input.GetKeyDown(Main.Settings.HotkeyEmergencyStop))
             {
-                EmergencyStopAll("用户触发急停热键，已释放全部按键并切回纯提示。");
-                if (Main.Settings.RunMode == SimHandRunMode.SafeInternal || Main.Settings.RunMode == SimHandRunMode.HardwareSendInput)
-                    Main.Settings.RunMode = SimHandRunMode.CoachOverlayOnly;
+                TriggerEmergencyStopFromHotkey();
                 return;
             }
+
+            if (ModSettingsGui.IsCapturingKey)
+                return;
+
+            bool ctrlShift = (UnityEngine.Input.GetKey(KeyCode.LeftControl) || UnityEngine.Input.GetKey(KeyCode.RightControl))
+                          && (UnityEngine.Input.GetKey(KeyCode.LeftShift) || UnityEngine.Input.GetKey(KeyCode.RightShift));
 
             if (Main.Settings.HotkeyCycleMode != KeyCode.None &&
                 (!Main.Settings.HotkeyCycleRequiresCtrlShift || ctrlShift) &&
@@ -854,8 +1188,11 @@ namespace AdofaiSimHand.Mod.Runtime
             SafeInternalDriver.ReleaseAllHeld(GetSafeProjectedClock());
             SafeInternalDriver.SetActive(false);
             _sendInputDriver.DisarmForPause();
+            if (_sendInputDriver.HasUnconfirmedReleasedKeys)
+                ArmStuckReleaseRetry();
             _jrpAdapter?.ReleaseAll();
             _standaloneKvAdapter?.ReleaseAll();
+            _hud?.ReleaseAllVisualHeld();
             _scheduler.InvalidateAndReleaseAll(GetSafeProjectedClock());
 
             if (clearPlan)
@@ -903,9 +1240,40 @@ namespace AdofaiSimHand.Mod.Runtime
             // so the target tile actually judged is hitFloor.nextfloor!
             var targetFloor = hitFloor.nextfloor ?? hitFloor;
             double speed = LiveChartExtractor.GetCurrentPlaybackSpeed();
-            double judgedProjectedSec = LiveChartExtractor.GetCurrentProjectedClockSec(speed);
-            double liveSong1x = LiveChartExtractor.GetLiveSongPosition1xSec();
-            double diffMs = (liveSong1x - targetFloor.entryTime) * 1000.0;
+            double callbackObsProjectedSec = LiveChartExtractor.GetCurrentProjectedClockSec(speed);
+            double callbackObs1x = LiveChartExtractor.GetLiveSongPosition1xSec();
+            double obsDiffMs = (callbackObs1x - targetFloor.entryTime) * 1000.0;
+
+            // Derive true judged input offset strictly from ADOFAI's own judged planet angle (matching scrController.UpdateHitErrorMeter IL).
+            // When unavailable (e.g. midspin / missing planet / invalid BPM / out-of-range angle), leave Clock 3 as Unknown (null)
+            // instead of substituting callback execution time!
+            double? trueJudgedProjectedSec = null;
+            double? trueJudgedErrMs = null;
+            try
+            {
+                var cond = ADOBase.conductor;
+                bool isMidspin = hitFloor.midSpin || (player != null && player.midspinInfiniteMargin);
+                if (!isMidspin && priorChosenPlanet != null && cond != null && cond.bpm > 1e-3f)
+                {
+                    double rawDiffRad = priorChosenPlanet.cachedAngle - priorChosenPlanet.targetExitAngle;
+                    if (hitFloor.isCCW) rawDiffRad = -rawDiffRad;
+                    if (!double.IsNaN(rawDiffRad) && !double.IsInfinity(rawDiffRad) && Math.Abs(rawDiffRad) < Math.PI)
+                    {
+                        // Early -> rawDiffRad > 0 -> signedLateRad < 0; Late -> rawDiffRad < 0 -> signedLateRad > 0
+                        double signedLateRad = -rawDiffRad;
+                        double effectiveBpm = cond.bpm * (hitFloor.speed > 1e-4f ? hitFloor.speed : 1.0) * speed;
+                        if (effectiveBpm > 1e-3)
+                        {
+                            double secPerRad = (60.0 / effectiveBpm) / Math.PI;
+                            double judgedOffsetSec = signedLateRad * secPerRad;
+                            trueJudgedErrMs = judgedOffsetSec * 1000.0;
+                            trueJudgedProjectedSec = (targetFloor.entryTime / speed) + judgedOffsetSec;
+                        }
+                    }
+                }
+            }
+            catch { }
+
             string marginStr = "Unknown";
             try
             {
@@ -913,12 +1281,15 @@ namespace AdofaiSimHand.Mod.Runtime
                     marginStr = player.marginTracker.lastAddedHitMargin.Value.ToString();
             }
             catch { }
-            AppendTimingEvent($"[JUDGED] TargetTile#{targetFloor.seqID}(from#{hitFloor.seqID}) Margin={marginStr} Entry1x={targetFloor.entryTime * 1000:F2}ms Live1x={liveSong1x * 1000:F2}ms Diff={diffMs:+0.00;-0.00}ms");
-            // Binary-search hits belonging to this target tile and stamp Clock 3 (handles Multitap tiles too!)
+            string judgedErrStr = trueJudgedErrMs.HasValue ? $"{trueJudgedErrMs.Value:+0.00;-0.00}ms" : "Unknown";
+            AppendTimingEvent($"[JUDGED] TargetTile#{targetFloor.seqID}(from#{hitFloor.seqID}) Margin={marginStr} Entry1x={targetFloor.entryTime * 1000:F2}ms AngleEstErr={judgedErrStr} | CallbackObs1x={callbackObs1x * 1000:F2}ms (ObsDiff={obsDiffMs:+0.00;-0.00}ms)");
+
+            // Binary-search hits belonging to this target tile and record BOTH true judged input timestamp (or null=Unknown)
+            // and separate callback observation timestamp (handles Multitap tiles too!)
             int firstIdx = FindFirstHitIndexAtOrAfter(_currentPlan.Hits, targetFloor.seqID);
             for (int i = firstIdx; i < _currentPlan.Hits.Count && _currentPlan.Hits[i].TileIndex == targetFloor.seqID; i++)
             {
-                if (_scheduler.RecordGameJudgment(_currentPlan.Hits[i].ActionIndex, judgedProjectedSec))
+                if (_scheduler.RecordGameJudgmentObservation(_currentPlan.Hits[i].ActionIndex, trueJudgedProjectedSec, callbackObsProjectedSec))
                     break;
             }
         }

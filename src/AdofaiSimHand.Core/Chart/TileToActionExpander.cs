@@ -132,17 +132,22 @@ namespace AdofaiSimHand.Core.Chart
                     }
                     else
                     {
-                        // NoHoldNeeded OR CanHitEnd(TapAtEnd): start tap + deduplicated end tap.
+                        // Verified from scrController.SetupImportantVariables IL:
+                        // requireHolding = ((int)Persistence.holdBehavior < 2) -> TRUE for CanHitEnd, FALSE for NoHoldNeeded!
+                        // Thus CanHitEnd(TapAtEnd) MUST keep the start key held slightly past the end tap so CheckPreHoldFail/UpdateHoldBehavior never kills the player.
+                        bool requiresHolding = rules.HoldBehavior == HoldBehaviorMode.CanHitEnd;
+                        double startHoldEnd1x = requiresHolding ? tile.HoldEndTime1xSec + 0.020 : tile.HitTime1xSec;
+
                         int cgStart = nextChordGroupId++;
                         for (int m = 0; m < tapCount; m++)
                         {
                             rawActions.Add(new RawAction
                             {
                                 TileIndex = tile.TileIndex,
-                                Kind = tapCount > 1 ? ExpandedActionKind.MultiTapMember : ExpandedActionKind.Tap,
+                                Kind = tapCount > 1 ? ExpandedActionKind.MultiTapMember : (requiresHolding ? ExpandedActionKind.HoldStart : ExpandedActionKind.Tap),
                                 Time1xSec = tile.HitTime1xSec,
-                                IsMandatoryHold = false,
-                                HoldEnd1xSec = tile.HitTime1xSec,
+                                IsMandatoryHold = requiresHolding,
+                                HoldEnd1xSec = startHoldEnd1x,
                                 TileBpm = tile.TileBpm,
                                 BeatNumber = tile.BeatNumber,
                                 ChordGroupId = cgStart,

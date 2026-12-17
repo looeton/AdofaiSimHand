@@ -21,6 +21,8 @@ namespace AdofaiSimHand.Mod.UI
         private static readonly string[] Tabs = { "运行模式", "16键位与导入", "指法与物理规则", "局部段落覆写", "HUD与导出" };
 
         private static int _capturingSlot = -1;
+        public static bool IsCapturingKey => _capturingSlot >= 0;
+        public static void CancelKeyCapture() { _capturingSlot = -1; }
         private static JipperImportPreview _pendingImportPreview;
         private static string _statusBanner = "";
 
@@ -38,7 +40,12 @@ namespace AdofaiSimHand.Mod.UI
 
             ctrl?.JrpAdapter?.EnsureBound();
 
-            _activeTab = GUILayout.Toolbar(_activeTab, Tabs);
+            int nextTab = GUILayout.Toolbar(_activeTab, Tabs);
+            if (nextTab != _activeTab)
+            {
+                _activeTab = nextTab;
+                _capturingSlot = -1;
+            }
             GUILayout.Space(8);
 
             if (!string.IsNullOrEmpty(_statusBanner))
@@ -100,9 +107,15 @@ namespace AdofaiSimHand.Mod.UI
             GUILayout.Space(6);
             if (GUILayout.Button("立即急停并释放所有按键"))
             {
-                ctrl?.EmergencyStopAll("用户在设置面板手动急停");
-                s.RunMode = SimHandRunMode.CoachOverlayOnly;
-                s.Save(Main.ModDir);
+                if (ctrl != null)
+                {
+                    ctrl.TriggerEmergencyStopFromHotkey();
+                }
+                else
+                {
+                    s.RunMode = SimHandRunMode.CoachOverlayOnly;
+                    s.Save(Main.ModDir);
+                }
             }
         }
 
@@ -170,24 +183,34 @@ namespace AdofaiSimHand.Mod.UI
                 GUILayout.Label("<color=yellow>提示：当前处于 SendInput 安全映射运行时，下方编辑的是原始基础 16 键布局。</color>");
             GUILayout.Label($"<i>{baseLayout.CalibrationNote}</i>");
 
-            // Capture key press if user clicked a slot
+            // Capture key press if user clicked a slot (EmergencyStop ALWAYS takes priority and cancels capture!)
             if (_capturingSlot >= 0 && Event.current != null && Event.current.isKey && Event.current.type == EventType.KeyDown && Event.current.keyCode != KeyCode.None)
             {
-                var vk = KeyCodeBridge.ToVirtualKeyCode(Event.current.keyCode);
-                if (vk != VirtualKeyCode.None && vk != VirtualKeyCode.Escape)
+                if (s.HotkeyEmergencyStop != KeyCode.None && Event.current.keyCode == s.HotkeyEmergencyStop)
                 {
-                    if (s.CustomSlotKeys == null || s.CustomSlotKeys.Length != 16)
-                        s.CustomSlotKeys = baseLayout.Slots.Select(sl => sl.PhysicalKey).ToArray();
-                    s.CustomSlotKeys[_capturingSlot] = vk;
                     _capturingSlot = -1;
-                    ctrl?.InvalidateAndRebuildPlan(false);
-                    s.Save(Main.ModDir);
+                    ctrl?.TriggerEmergencyStopFromHotkey();
+                    _statusBanner = "已响应急停热键并取消录键。";
                     Event.current.Use();
                 }
-                else if (vk == VirtualKeyCode.Escape)
+                else
                 {
-                    _capturingSlot = -1;
-                    Event.current.Use();
+                    var vk = KeyCodeBridge.ToVirtualKeyCode(Event.current.keyCode);
+                    if (vk != VirtualKeyCode.None && vk != VirtualKeyCode.Escape)
+                    {
+                        if (s.CustomSlotKeys == null || s.CustomSlotKeys.Length != 16)
+                            s.CustomSlotKeys = baseLayout.Slots.Select(sl => sl.PhysicalKey).ToArray();
+                        s.CustomSlotKeys[_capturingSlot] = vk;
+                        _capturingSlot = -1;
+                        ctrl?.InvalidateAndRebuildPlan(false);
+                        s.Save(Main.ModDir);
+                        Event.current.Use();
+                    }
+                    else if (vk == VirtualKeyCode.Escape)
+                    {
+                        _capturingSlot = -1;
+                        Event.current.Use();
+                    }
                 }
             }
 
@@ -331,14 +354,16 @@ namespace AdofaiSimHand.Mod.UI
                     else
                     {
                         int? cap = int.TryParse(_ovTabubCapStr, out int cVal) && cVal >= 1 && cVal <= 8 ? cVal : (int?)null;
-                        ctrl.CurrentChartOverrides.Add(new TileOverrideRule
+                        var candidate = new List<TileOverrideRule>(ctrl.CurrentChartOverrides);
+                        candidate.Add(new TileOverrideRule
                         {
                             StartTileIndex = st,
                             EndTileIndex = en,
                             ForceHand = _ovHandChoice == 1 ? HandSide.Left : (_ovHandChoice == 2 ? HandSide.Right : (HandSide?)null),
                             MaxKeysPerHand = cap
                         });
-                        ctrl.SaveCurrentChartOverridesAndRebuild();
+                        ctrl.TryApplyChartOverrides(candidate, out string applyMsg);
+                        _statusBanner = applyMsg;
                     }
                 }
                 else
@@ -356,8 +381,10 @@ namespace AdofaiSimHand.Mod.UI
                 GUILayout.Label($"#{r.StartTileIndex}..{(r.EndTileIndex < 0 ? "EOF" : r.EndTileIndex.ToString())} | 手:{(r.ForceHand?.ToString() ?? "自动")} | 单手上限:{(r.MaxKeysPerHand?.ToString() ?? "默认")}");
                 if (GUILayout.Button("删除", GUILayout.Width(60)))
                 {
-                    ctrl.CurrentChartOverrides.RemoveAt(i);
-                    ctrl.SaveCurrentChartOverridesAndRebuild();
+                    var candidate = new List<TileOverrideRule>(ctrl.CurrentChartOverrides);
+                    candidate.RemoveAt(i);
+                    ctrl.TryApplyChartOverrides(candidate, out string applyMsg);
+                    _statusBanner = applyMsg;
                     break;
                 }
                 GUILayout.EndHorizontal();
@@ -376,14 +403,13 @@ namespace AdofaiSimHand.Mod.UI
             if (nextJrp != s.EnableJipperResourcePackBridge) { s.EnableJipperResourcePackBridge = nextJrp; visToggleChanged = true; }
             bool nextKv = GUILayout.Toggle(s.EnableStandaloneKeyViewerBridge, " 安全内注入时兼容独立版 KeyViewer");
             if (nextKv != s.EnableStandaloneKeyViewerBridge) { s.EnableStandaloneKeyViewerBridge = nextKv; visToggleChanged = true; }
+            visToggleChanged |= SliderFloat("HUD 缩放", ref s.HudScale, 0.5f, 1.8f);
+            visToggleChanged |= SliderFloat("HUD 不透明度", ref s.HudOpacity, 0.25f, 1.0f);
+            visToggleChanged |= SliderFloat("HUD 水平位置 X", ref s.HudPosX, 0.1f, 0.9f);
+            visToggleChanged |= SliderFloat("HUD 垂直位置 Y", ref s.HudPosY, 0.08f, 0.92f);
+            visToggleChanged |= SliderDouble("预告提前量 Lookahead (ms)", ref s.LookaheadMs, 150, 900, "F0");
+            visToggleChanged |= SliderDouble("最小视觉亮灯时长 (ms, 防60FPS丢闪)", ref s.MinVisualFlashMs, 15, 80, "F0");
             if (visToggleChanged) s.Save(Main.ModDir);
-
-            SliderFloat("HUD 缩放", ref s.HudScale, 0.5f, 1.8f);
-            SliderFloat("HUD 不透明度", ref s.HudOpacity, 0.25f, 1.0f);
-            SliderFloat("HUD 水平位置 X", ref s.HudPosX, 0.1f, 0.9f);
-            SliderFloat("HUD 垂直位置 Y", ref s.HudPosY, 0.08f, 0.92f);
-            SliderDouble("预告提前量 Lookahead (ms)", ref s.LookaheadMs, 150, 900, "F0");
-            SliderDouble("最小视觉亮灯时长 (ms, 防60FPS丢闪)", ref s.MinVisualFlashMs, 15, 80, "F0");
 
             GUILayout.Space(6);
             GUILayout.Label("<b>导出当前谱面 16K 逐击诊断表</b>");
@@ -427,12 +453,18 @@ namespace AdofaiSimHand.Mod.UI
             return false;
         }
 
-        private static void SliderFloat(string label, ref float val, float min, float max)
+        private static bool SliderFloat(string label, ref float val, float min, float max)
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label($"{label}: {val:F2}", GUILayout.Width(280));
-            val = GUILayout.HorizontalSlider(val, min, max, GUILayout.Width(180));
+            float next = Mathf.Round(GUILayout.HorizontalSlider(val, min, max, GUILayout.Width(180)) * 100f) / 100f;
             GUILayout.EndHorizontal();
+            if (Math.Abs(next - val) >= 0.01f)
+            {
+                val = next;
+                return true;
+            }
+            return false;
         }
 
         private static string ShortActuator(ActuatorId a)

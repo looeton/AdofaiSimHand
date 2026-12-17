@@ -149,5 +149,106 @@ namespace AdofaiSimHand.Tests
             Assert.Contains("SelectionReason", csv);
             Assert.Contains("\"canAutoExecute\"", json);
         }
+
+        [Fact]
+        public void AdofaiFileParser_AppliesFloor0Actions_AndZeroDurationHold()
+        {
+            const string json = @"{
+                ""angleData"": [0, 90, 0],
+                ""settings"": { ""bpm"": 120, ""offset"": 0, ""song"": ""Floor0AndZeroHold"" },
+                ""actions"": [
+                    { ""floor"": 0, ""eventType"": ""SetSpeed"", ""speedType"": ""Bpm"", ""beatsPerMinute"": 240 },
+                    { ""floor"": 0, ""eventType"": ""Twirl"" },
+                    { ""floor"": 2, ""eventType"": ""Hold"", ""duration"": 0 }
+                ]
+            }";
+            var chart = AdofaiFileParser.ParseJson(json);
+            Assert.Equal(3, chart.Tiles.Count);
+            Assert.Equal(240.0, chart.Tiles[0].TileBpm, 3);
+            // Floor 0 Twirl sets isCcw=true, so tile 2 (prev=0 -> entry=180, exit=90) travels 270 deg CCW (not 90 deg CW)!
+            Assert.Equal(270.0, chart.Tiles[1].AngleDeg, 3);
+            Assert.True(chart.Tiles[1].IsHold);
+            Assert.Equal(chart.Tiles[2].HitTime1xSec, chart.Tiles[1].HoldEndTime1xSec, 4);
+        }
+
+        [Fact]
+        public void ChartFingerprint_IncludesTileBpmAndBeatNumber_SoTbpmCacheMatchesFreshPlanner()
+        {
+            // Regression for review #05: identical hit times & BaseBpm, different TileBpm (200 vs 800) with TileTbpm mode!
+            TileEvent[] MakeTiles(double tileBpm) => new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = tileBpm, BeatNumber = 0.0 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.050, TileBpm = tileBpm, BeatNumber = 0.050 * tileBpm / 60.0 }
+            };
+
+            var t200 = MakeTiles(200);
+            var t800 = MakeTiles(800);
+            var c200 = new ChartTimeline { BaseBpm = 200, Tiles = t200, ChartFingerprint = ChartTimeline.ComputeFingerprint(t200, 200) };
+            var c800 = new ChartTimeline { BaseBpm = 200, Tiles = t800, ChartFingerprint = ChartTimeline.ComputeFingerprint(t800, 200) };
+
+            Assert.NotEqual(c200.ChartFingerprint, c800.ChartFingerprint);
+            // Legacy v1 fingerprints were identical (verifying migration helper preserves old lookup key)
+            Assert.Equal(ChartTimeline.ComputeLegacyV1Fingerprint(t200, 200), ChartTimeline.ComputeLegacyV1Fingerprint(t800, 200));
+
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings { BpmReference = BpmReferenceMode.TileTbpm, NeverRollBpm = 500.0 };
+            var warmPlanner = new Human16KPlanner();
+            warmPlanner.Plan(c200, layout, settings);
+            var warm = warmPlanner.Plan(c800, layout, settings);
+            var fresh = new Human16KPlanner().Plan(c800, layout, settings);
+
+            Assert.Equal(fresh.Hits.Select(h => h.PhysicalKey), warm.Hits.Select(h => h.PhysicalKey));
+        }
+
+        [Fact]
+        public void PlannerCache_DistinguishesSubTenthMsThreshold_HoldEndDedupTolerance_AndInvalidSpeedBothWays()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+
+            // 1) 85.70ms vs 85.73ms across 700 BPM (85.714ms) boundary
+            ChartTimeline MakeTwo(double ms2)
+            {
+                var tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200, BeatNumber = 0.0 },
+                    new TileEvent { TileIndex = 2, HitTime1xSec = ms2 / 1000.0, TileBpm = 200, BeatNumber = ms2 * 200.0 / 60000.0 }
+                };
+                return new ChartTimeline { BaseBpm = 200, Tiles = tiles, ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 200) };
+            }
+            var engine1 = new Human16KPlanner();
+            var c1 = MakeTwo(85.70);
+            var c2 = MakeTwo(85.73);
+            engine1.Plan(c1, layout, new PlannerSettings());
+            var cachedC2 = engine1.Plan(c2, layout, new PlannerSettings());
+            var freshC2 = new Human16KPlanner().Plan(c2, layout, new PlannerSettings());
+            Assert.Equal(freshC2.Hits.Select(h => h.PhysicalKey), cachedC2.Hits.Select(h => h.PhysicalKey));
+
+            // 2) HoldEndDedupToleranceSec 0.003 vs 0.001
+            var holdTiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, IsHold = true, HoldEndTime1xSec = 0.500, TileBpm = 120 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.502, TileBpm = 120, BeatNumber = 1.004 }
+            };
+            var holdChart = new ChartTimeline { BaseBpm = 120, Tiles = holdTiles, ChartFingerprint = ChartTimeline.ComputeFingerprint(holdTiles, 120) };
+            var engine2 = new Human16KPlanner();
+            engine2.Plan(holdChart, layout, new PlannerSettings(), new EffectiveGameRules { HoldEndDedupToleranceSec = 0.003 });
+            var cachedStrict = engine2.Plan(holdChart, layout, new PlannerSettings(), new EffectiveGameRules { HoldEndDedupToleranceSec = 0.001 });
+            var freshStrict = new Human16KPlanner().Plan(holdChart, layout, new PlannerSettings(), new EffectiveGameRules { HoldEndDedupToleranceSec = 0.001 });
+            Assert.Equal(freshStrict.Hits.Count, cachedStrict.Hits.Count);
+
+            // 3) Invalid speed 6.0x <-> valid speed 1.0x in BOTH orders under LockOriginal1x
+            var simpleChart = MakeTwo(500.0);
+            var engineA = new Human16KPlanner();
+            var p1First = engineA.Plan(simpleChart, layout, new PlannerSettings { PlaybackSpeed = 1.0 });
+            var p6Second = engineA.Plan(simpleChart, layout, new PlannerSettings { PlaybackSpeed = 6.0 });
+            Assert.True(p1First.CanAutoExecute);
+            Assert.False(p6Second.CanAutoExecute);
+
+            var engineB = new Human16KPlanner();
+            var p6First = engineB.Plan(simpleChart, layout, new PlannerSettings { PlaybackSpeed = 6.0 });
+            var p1Second = engineB.Plan(simpleChart, layout, new PlannerSettings { PlaybackSpeed = 1.0 });
+            Assert.False(p6First.CanAutoExecute);
+            Assert.True(p1Second.CanAutoExecute);
+        }
     }
 }

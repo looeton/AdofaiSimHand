@@ -243,7 +243,7 @@ namespace AdofaiSimHand.Mod.Input
                         __result += FrameUpKeys.Count;
                         break;
                     case ButtonState.IsDown:
-                        __result += HeldKeys.Count;
+                        __result += Math.Max(HeldKeys.Count, FrameDownKeys.Count);
                         break;
                 }
             }

@@ -37,7 +37,7 @@ namespace AdofaiSimHand.Core.Chart
         public double HoldEndDedupToleranceSec { get; init; } = 0.003;
 
         public string ComputeHashToken()
-            => $"HB{(int)HoldBehavior}_ES{(int)CanHitEndStrategy}_MT{(int)MultiTapBehavior}";
+            => $"HB{(int)HoldBehavior}_ES{(int)CanHitEndStrategy}_MT{(int)MultiTapBehavior}_TOL{HoldEndDedupToleranceSec.ToString("G17", CultureInfo.InvariantCulture)}";
     }
 
     public sealed class TileEvent
@@ -67,6 +67,68 @@ namespace AdofaiSimHand.Core.Chart
         public IReadOnlyList<TileEvent> Tiles { get; init; } = Array.Empty<TileEvent>();
 
         public static string ComputeFingerprint(IReadOnlyList<TileEvent> tiles, double baseBpm)
+        {
+            var sb = new StringBuilder();
+            sb.Append("v2|").Append(baseBpm.ToString("F3", CultureInfo.InvariantCulture)).Append('|');
+            if (tiles != null)
+            {
+                foreach (var t in tiles)
+                {
+                    sb.Append(t.TileIndex).Append(':')
+                      .Append(Math.Round(t.HitTime1xSec * 10000.0)).Append(':')
+                      .Append(Math.Round(t.TileBpm * 100.0)).Append(':')
+                      .Append(Math.Round(t.BeatNumber * 1000.0)).Append(':')
+                      .Append(t.IsMidspin ? 'M' : '.')
+                      .Append(t.IsAutoPlay ? 'A' : '.')
+                      .Append(t.IsFreeRoam ? 'F' : '.')
+                      .Append(t.IsHold ? $"H{Math.Round(t.HoldEndTime1xSec * 10000.0)}" : ".")
+                      .Append($"T{t.TapsNeeded};");
+                }
+            }
+            using (var sha = SHA256.Create())
+            {
+                byte[] bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
+                return BitConverter.ToString(bytes).Replace("-", "").Substring(0, 16);
+            }
+        }
+
+        /// <summary>
+        /// High-precision exact content hash used exclusively by PlanCacheKey so sub-0.1ms threshold differences
+        /// (e.g. 85.70ms vs 85.73ms across a 700 BPM boundary) NEVER collide in the planner cache,
+        /// while keeping ChartFingerprint stable for persisted per-chart override filenames.
+        /// </summary>
+        public static string ComputeExactCacheHash(IReadOnlyList<TileEvent> tiles, double baseBpm)
+        {
+            var inv = CultureInfo.InvariantCulture;
+            var sb = new StringBuilder();
+            sb.Append("exact1|").Append(baseBpm.ToString("G17", inv)).Append('|');
+            if (tiles != null)
+            {
+                foreach (var t in tiles)
+                {
+                    sb.Append(t.TileIndex).Append(':')
+                      .Append(t.HitTime1xSec.ToString("G17", inv)).Append(':')
+                      .Append(t.TileBpm.ToString("G17", inv)).Append(':')
+                      .Append(t.BeatNumber.ToString("G17", inv)).Append(':')
+                      .Append(t.IsMidspin ? 'M' : '.')
+                      .Append(t.IsAutoPlay ? 'A' : '.')
+                      .Append(t.IsFreeRoam ? 'F' : '.')
+                      .Append(t.IsHold ? $"H{t.HoldEndTime1xSec.ToString("G17", inv)}" : ".")
+                      .Append($"T{t.TapsNeeded};");
+                }
+            }
+            using (var sha = SHA256.Create())
+            {
+                byte[] bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
+                return BitConverter.ToString(bytes).Replace("-", "").Substring(0, 24);
+            }
+        }
+
+        /// <summary>
+        /// Legacy v1 fingerprint (prior to including TileBpm and BeatNumber) kept strictly for migrating
+        /// pre-existing per-chart override JSON files seamlessly.
+        /// </summary>
+        public static string ComputeLegacyV1Fingerprint(IReadOnlyList<TileEvent> tiles, double baseBpm)
         {
             var sb = new StringBuilder();
             sb.Append(baseBpm.ToString("F3", CultureInfo.InvariantCulture)).Append('|');

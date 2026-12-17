@@ -108,9 +108,10 @@ namespace AdofaiSimHand.Core.Planner
             ? Math.Max(MinHoldMs, Math.Min(MaxHoldMs, 60000.0 / HoldTimeBpm))
             : Math.Max(MinHoldMs, 40.0);
 
-        public List<ConfigValidationIssue> ValidateConfig()
+        public List<ConfigValidationIssue> ValidateConfig(double? overridePlaybackSpeed = null)
         {
             var issues = new List<ConfigValidationIssue>();
+            double speedToValidate = overridePlaybackSpeed ?? PlaybackSpeed;
             if (MaxIndexBpm <= 0)
             {
                 issues.Add(new ConfigValidationIssue
@@ -156,13 +157,13 @@ namespace AdofaiSimHand.Core.Planner
                     Message = $"提示：NeverRollBpm ({NeverRollBpm}) 高于 MaxIndexBpm ({MaxIndexBpm})，在 ({MaxIndexBpm}, {NeverRollBpm}] 区间将按高优先级禁止合组。"
                 });
             }
-            if (PlaybackSpeed <= 0.05 || PlaybackSpeed > 5.0)
+            if (speedToValidate <= 0.05 || speedToValidate > 5.0)
             {
                 issues.Add(new ConfigValidationIssue
                 {
                     IsError = true,
                     Code = "INVALID_SPEED",
-                    Message = $"PlaybackSpeed ({PlaybackSpeed}) 超出合理范围 (0.05..5.0)。"
+                    Message = $"PlaybackSpeed ({speedToValidate}) 超出合理范围 (0.05..5.0)。"
                 });
             }
             return issues;
@@ -232,7 +233,9 @@ namespace AdofaiSimHand.Core.Planner
             EffectiveGameRules gameRules,
             PlannerSettings settings)
         {
-            ChartFingerprint = chart?.ChartFingerprint ?? "NONE";
+            ChartFingerprint = chart != null && chart.Tiles != null && chart.Tiles.Count > 0
+                ? ChartTimeline.ComputeExactCacheHash(chart.Tiles, chart.BaseBpm)
+                : (!string.IsNullOrEmpty(chart?.ChartFingerprint) ? chart.ChartFingerprint : "NONE");
             KeyPoolHash = budget?.PoolHash ?? "NONE";
             AnatomyLayoutHash = layout?.ComputeAnatomyHash() ?? "NONE";
             GameRulesToken = (gameRules ?? new EffectiveGameRules()).ComputeHashToken();

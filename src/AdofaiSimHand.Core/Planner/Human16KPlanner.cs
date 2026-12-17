@@ -121,27 +121,17 @@ namespace AdofaiSimHand.Core.Planner
             gameRules = gameRules ?? new EffectiveGameRules();
             budgetConfig = budgetConfig ?? new KeyBudgetConfig();
 
+            var currentConfigIssues = ValidateSettingsAndLayout(settings, layout, overridePlaybackSpeed: null);
             var budget = KeyBudgetResolver.Resolve(layout, budgetConfig);
             var cacheKey = new PlanCacheKey(chart, budget, layout, gameRules, settings);
             string keyStr = cacheKey.ToKeyString();
 
-            // Check cached 1.0x structural plan when LockOriginal1x; project speed if PlaybackSpeed differs.
+            // Check cached 1.0x structural plan when LockOriginal1x; ALWAYS apply current-call config validation!
             if (_cache.TryGetValue(keyStr, out var cached))
             {
                 if (Math.Abs(cached.PlaybackSpeed - settings.PlaybackSpeed) < 1e-6)
-                    return cached;
-                return ProjectSpeedFromCached1x(cached, settings, layout);
-            }
-
-            var configIssues = settings.ValidateConfig();
-            if (layout.HasDuplicatePhysicalKeys(out var dupes))
-            {
-                configIssues.Add(new ConfigValidationIssue
-                {
-                    IsError = true,
-                    Code = "DUPLICATE_LAYOUT_KEYS",
-                    Message = "16 键布局存在重复物理按键: " + string.Join(", ", dupes)
-                });
+                    return AttachConfigIssues(cached, currentConfigIssues);
+                return ProjectSpeedFromCached1x(cached, settings, layout, currentConfigIssues);
             }
 
             var expanded = TileToActionExpander.Expand(chart, gameRules);
@@ -149,15 +139,70 @@ namespace AdofaiSimHand.Core.Planner
                 ? settings.PlaybackSpeed
                 : 1.0;
 
-            var tabubs = PatternAndTabubSegmenter.Segment(expanded.Actions, settings, planningScale);
-            var built = SolveJointly(chart, expanded, tabubs, layout, budget, settings, cacheKey, configIssues, planningScale);
+            // Never bake a transient invalid PlaybackSpeed (e.g. 6.0x) into the reusable 1.0x LockOriginal1x cache entry!
+            var baseConfigIssues = settings.SpeedMode == SpeedPlanningMode.LockOriginal1x
+                ? ValidateSettingsAndLayout(settings, layout, overridePlaybackSpeed: 1.0)
+                : currentConfigIssues;
 
-            // Cache at planningScale (1.0x for LockOriginal1x); if LockOriginal1x and PlaybackSpeed != 1.0x, project!
+            var tabubs = PatternAndTabubSegmenter.Segment(expanded.Actions, settings, planningScale);
+            var built = SolveJointly(chart, expanded, tabubs, layout, budget, settings, cacheKey, baseConfigIssues, planningScale);
+
+            // Cache clean base plan at planningScale (1.0x for LockOriginal1x); project & attach currentConfigIssues if needed!
             _cache[keyStr] = built;
             if (settings.SpeedMode == SpeedPlanningMode.LockOriginal1x && Math.Abs(settings.PlaybackSpeed - 1.0) > 1e-6)
-                return ProjectSpeedFromCached1x(built, settings, layout);
+                return ProjectSpeedFromCached1x(built, settings, layout, currentConfigIssues);
 
-            return built;
+            return AttachConfigIssues(built, currentConfigIssues);
+        }
+
+        private static List<ConfigValidationIssue> ValidateSettingsAndLayout(
+            PlannerSettings settings,
+            Key16Layout layout,
+            double? overridePlaybackSpeed)
+        {
+            var issues = settings.ValidateConfig(overridePlaybackSpeed);
+            if (layout.HasDuplicatePhysicalKeys(out var dupes))
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "DUPLICATE_LAYOUT_KEYS",
+                    Message = "16 键布局存在重复物理按键: " + string.Join(", ", dupes)
+                });
+            }
+            return issues;
+        }
+
+        private static FingeringPlan AttachConfigIssues(FingeringPlan plan, IReadOnlyList<ConfigValidationIssue> currentIssues)
+        {
+            if (ConfigIssuesEqual(plan.ConfigIssues, currentIssues))
+                return plan;
+
+            return new FingeringPlan
+            {
+                CacheKey = plan.CacheKey,
+                ChartName = plan.ChartName,
+                LayoutPresetId = plan.LayoutPresetId,
+                PlaybackSpeed = plan.PlaybackSpeed,
+                Hits = plan.Hits,
+                Events = plan.Events,
+                UnsupportedSegments = plan.UnsupportedSegments,
+                Diagnostics = plan.Diagnostics,
+                ConfigIssues = currentIssues,
+                DistinctKeysUsedCount = plan.DistinctKeysUsedCount
+            };
+        }
+
+        private static bool ConfigIssuesEqual(IReadOnlyList<ConfigValidationIssue> a, IReadOnlyList<ConfigValidationIssue> b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null || a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (a[i].IsError != b[i].IsError || !string.Equals(a[i].Code, b[i].Code, StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
         }
 
         private sealed class ActiveOccupant
@@ -198,13 +243,22 @@ namespace AdofaiSimHand.Core.Planner
             double actSwitchSec = settings.MinActuatorSwitchMs / 1000.0;
 
             var rng = settings.EnableHumanJitter ? new Random(settings.JitterSeed) : null;
+            double lastNonChordPressSec = double.NegativeInfinity;
 
             for (int tIdx = 0; tIdx < tabubs.Count; tIdx++)
             {
                 var tab = tabubs[tIdx];
-                double nextTabubStartSec = tIdx + 1 < tabubs.Count
-                    ? tabubs[tIdx + 1].Groups[0].TimeSec
-                    : double.PositiveInfinity;
+                if (tab.Groups.Count == 0) continue;
+
+                double nextTabubStartSec = double.PositiveInfinity;
+                for (int nt = tIdx + 1; nt < tabubs.Count; nt++)
+                {
+                    if (tabubs[nt].Groups.Count > 0)
+                    {
+                        nextTabubStartSec = tabubs[nt].Groups[0].TimeSec;
+                        break;
+                    }
+                }
 
                 int tabMemberCount = 0;
                 for (int gi = 0; gi < tab.Groups.Count; gi++)
@@ -213,21 +267,30 @@ namespace AdofaiSimHand.Core.Planner
                 RollingOrder order = tab.ActiveOverride?.OverrideRollingOrder ?? settings.RollingOrder;
                 RollDirection dir = tab.ActiveOverride?.OverrideRollDirection ?? settings.RollDirection;
 
+                int tabSeqCap = tab.ActiveOverride?.MaxKeysPerHand != null
+                    ? Math.Max(1, Math.Min(8, tab.ActiveOverride.MaxKeysPerHand.Value))
+                    : 8;
+                int primaryDesiredLen = Math.Max(1, Math.Min(tabSeqCap, tabMemberCount));
+                int altDesiredLen = Math.Max(1, Math.Min(tabSeqCap, Math.Max(1, tabMemberCount - primaryDesiredLen)));
+
                 // Build preferred slot order for the assigned hand (and fallback opposite hand if not locked).
-                int[] primarySeq = layout.GetRollSequence(tab.AssignedHand, Math.Min(8, tabMemberCount), order, dir, settings.AdaptiveTierMode);
+                int[] primarySeq = layout.GetRollSequence(tab.AssignedHand, primaryDesiredLen, order, dir, settings.AdaptiveTierMode);
                 int[] fullPrimarySeq = layout.GetRollSequence(tab.AssignedHand, 8, order, dir, false);
                 HandSide altHand = PatternAndTabubSegmenter.Opposite(tab.AssignedHand);
-                int[] altSeq = layout.GetRollSequence(altHand, Math.Min(8, tabMemberCount), order, dir, settings.AdaptiveTierMode);
+                int[] altSeq = layout.GetRollSequence(altHand, altDesiredLen, order, dir, settings.AdaptiveTierMode);
                 int[] fullAltSeq = layout.GetRollSequence(altHand, 8, order, dir, false);
 
                 var tabOccupants = new List<ActiveOccupant>(tabMemberCount);
                 int memberCursor = 0;
+                int leftUsedInTabub = 0;
+                int rightUsedInTabub = 0;
 
                 for (int gi = 0; gi < tab.Groups.Count; gi++)
                 {
                     var grp = tab.Groups[gi];
                     var usedSlotsThisChord = new HashSet<int>();
                     var usedActuatorsThisChord = new HashSet<ActuatorId>();
+                    double groupMaxPressSec = lastNonChordPressSec;
 
                     for (int mi = 0; mi < grp.Members.Count; mi++)
                     {
@@ -238,8 +301,14 @@ namespace AdofaiSimHand.Core.Planner
                         if (rng != null && !act.IsMandatoryHold)
                         {
                             double jitterSec = SampleGaussian(rng, settings.JitterSigmaMs) / 1000.0;
-                            pressTimeSec = Math.Max(0.0, pressTimeSec + jitterSec);
+                            double minAllowedSec = double.IsNegativeInfinity(lastNonChordPressSec) ? 0.0 : lastNonChordPressSec + 0.0005;
+                            double nextGrpSec = (gi + 1 < tab.Groups.Count) ? tab.Groups[gi + 1].TimeSec : nextTabubStartSec;
+                            double maxAllowedSec = double.IsInfinity(nextGrpSec) ? double.PositiveInfinity : Math.Max(minAllowedSec, nextGrpSec - 0.0005);
+                            pressTimeSec = Math.Min(maxAllowedSec, Math.Max(minAllowedSec, pressTimeSec + jitterSec));
+                            pressTime1xSec = pressTimeSec * planningScale;
                         }
+                        if (pressTimeSec > groupMaxPressSec)
+                            groupMaxPressSec = pressTimeSec;
 
                         // Compute initial planned release time for this hit BEFORE checking occupancy.
                         double plannedReleaseSec = ComputeInitialReleaseTimeSec(
@@ -251,6 +320,10 @@ namespace AdofaiSimHand.Core.Planner
                         bool handLocked = tab.HandLockedByOverride || tileOv?.ForceHand != null;
                         HandSide desiredHand = tileOv?.ForceHand ?? tab.AssignedHand;
                         VirtualKeyCode? forcedKey = tileOv?.ForcePhysicalKey;
+                        int? rawExplicitCap = tileOv?.MaxKeysPerHand ?? tab.ActiveOverride?.MaxKeysPerHand;
+                        int? explicitHandCap = rawExplicitCap.HasValue
+                            ? Math.Max(1, Math.Min(8, rawExplicitCap.Value))
+                            : (int?)null;
 
                         int preferredSlot = memberCursor < primarySeq.Length
                             ? primarySeq[memberCursor]
@@ -267,6 +340,7 @@ namespace AdofaiSimHand.Core.Planner
                             layout, desiredHand, altHand, preferredSlot,
                             desiredHand == tab.AssignedHand ? primarySeq : altSeq,
                             desiredHand == tab.AssignedHand ? fullPrimarySeq : fullAltSeq,
+                            desiredHand == tab.AssignedHand ? altSeq : primarySeq,
                             desiredHand == tab.AssignedHand ? fullAltSeq : fullPrimarySeq,
                             forcedKey, handLocked);
 
@@ -286,6 +360,9 @@ namespace AdofaiSimHand.Core.Planner
                             minHoldSec,
                             planningScale,
                             settings.AllowHoldShorteningForFeasibility,
+                            explicitHandCap,
+                            leftUsedInTabub,
+                            rightUsedInTabub,
                             out Key16Slot chosenSlot,
                             out ActuatorId chosenActuator,
                             out string resolutionNote);
@@ -295,6 +372,8 @@ namespace AdofaiSimHand.Core.Planner
                             usedDistinctKeys.Add(chosenSlot.PhysicalKey);
                             usedSlotsThisChord.Add(chosenSlot.SlotIndex);
                             usedActuatorsThisChord.Add(chosenActuator);
+                            if (chosenSlot.Hand == HandSide.Left) leftUsedInTabub++;
+                            else rightUsedInTabub++;
 
                             var tier = ClassifyTier(tabMemberCount, chosenSlot, usedDistinctKeys.Count, tab.Groups.Count, settings.AdaptiveTierMode);
                             double release1xSec = act.IsMandatoryHold
@@ -351,10 +430,27 @@ namespace AdofaiSimHand.Core.Planner
                                 ? (layout.FindSlotByPhysicalKey(forcedKey.Value) ?? layout.GetSlot(preferredSlot))
                                 : layout.GetSlot(preferredSlot);
 
-                            string diagCode = forcedKey.HasValue ? "OVERRIDE_KEY_CONFLICT" : "BIOMECHANICAL_INFEASIBLE";
-                            string diagMsg = forcedKey.HasValue
-                                ? $"砖 #{act.TileIndex} 局部覆写键 {VirtualKeyCodeInfo.ToShortLabel(forcedKey.Value)} 在 {pressTimeSec * 1000:F1}ms 与长按/冷却/有效键池硬约束冲突，无可行解。"
-                                : $"砖 #{act.TileIndex} 在 {pressTimeSec * 1000:F1}ms 触发物理容量极限（所有合法键位/施力部位均被占满或处于冷却，且禁止违反硬约束），标记为不可自动执行。";
+                            string diagCode;
+                            string diagMsg;
+                            bool hitCapConflict = explicitHandCap.HasValue
+                                && (desiredHand == HandSide.Left ? leftUsedInTabub : rightUsedInTabub) >= explicitHandCap.Value;
+                            if (forcedKey.HasValue)
+                            {
+                                diagCode = "OVERRIDE_KEY_CONFLICT";
+                                diagMsg = $"砖 #{act.TileIndex} 局部覆写键 {VirtualKeyCodeInfo.ToShortLabel(forcedKey.Value)} 在 {pressTimeSec * 1000:F1}ms 与长按/冷却/有效键池硬约束冲突，无可行解。";
+                            }
+                            else if (hitCapConflict)
+                            {
+                                diagCode = "OVERRIDE_HAND_CAP_CONFLICT";
+                                diagMsg = handLocked
+                                    ? $"砖 #{act.TileIndex} 触发局部覆写冲突：强制手 ({desiredHand}) 与单手键上限 ({explicitHandCap.Value}) 无法同时满足（本串共 {tabMemberCount} 击），已禁止自动执行。"
+                                    : $"砖 #{act.TileIndex} 超出局部单手键上限 ({explicitHandCap.Value}) 且无可用对侧手键位，已禁止自动执行。";
+                            }
+                            else
+                            {
+                                diagCode = "BIOMECHANICAL_INFEASIBLE";
+                                diagMsg = $"砖 #{act.TileIndex} 在 {pressTimeSec * 1000:F1}ms 触发物理容量极限（所有合法键位/施力部位均被占满或处于冷却，且禁止违反硬约束），标记为不可自动执行。";
+                            }
 
                             diagnostics.Add(new ConflictDiagnostic
                             {
@@ -393,6 +489,7 @@ namespace AdofaiSimHand.Core.Planner
 
                         memberCursor++;
                     }
+                    lastNonChordPressSec = groupMaxPressSec;
                 }
 
                 // Refine wave release timing across ordinary keys of this tabub (never touching mandatory Holds or violating future presses)
@@ -435,6 +532,9 @@ namespace AdofaiSimHand.Core.Planner
             double minHoldSec,
             double planningScale,
             bool allowHoldShortening,
+            int? explicitHandCap,
+            int leftUsedInTabub,
+            int rightUsedInTabub,
             out Key16Slot chosenSlot,
             out ActuatorId chosenActuator,
             out string resolutionNote)
@@ -459,6 +559,14 @@ namespace AdofaiSimHand.Core.Planner
                     var slot = cand.Slot;
                     if (!budget.IsSlotAllowed(slot.SlotIndex)) continue;
                     if (usedSlotsThisChord.Contains(slot.SlotIndex)) continue;
+
+                    // Enforce explicit per-hand cap from TileOverrideRule even when hand is locked or chord exceeds cap!
+                    if (explicitHandCap.HasValue)
+                    {
+                        int usedForHand = slot.Hand == HandSide.Left ? leftUsedInTabub : rightUsedInTabub;
+                        if (usedForHand >= explicitHandCap.Value)
+                            continue;
+                    }
 
                     // Global total distinct key conservation check (no forced 2+2!)
                     if (!usedDistinctKeys.Contains(slot.PhysicalKey) && usedDistinctKeys.Count >= budget.TotalDistinctKeyLimit)
@@ -698,6 +806,7 @@ namespace AdofaiSimHand.Core.Planner
             int preferredSlot,
             int[] primaryShortSeq,
             int[] primaryFullSeq,
+            int[] altShortSeq,
             int[] altFullSeq,
             VirtualKeyCode? forcedKey,
             bool handLocked)
@@ -728,6 +837,7 @@ namespace AdofaiSimHand.Core.Planner
 
             if (!handLocked)
             {
+                foreach (int s in altShortSeq) AddIdx(s, false, false);
                 foreach (int s in altFullSeq) AddIdx(s, false, false);
             }
             return result;
@@ -840,7 +950,8 @@ namespace AdofaiSimHand.Core.Planner
                     double maxPrevRel = h.PressTimeSec - Math.Min(keyCooldownSec, 0.002);
                     if (!prev.IsMandatoryHold && prev.ReleaseTimeSec > maxPrevRel)
                     {
-                        double clamped = Math.Max(prev.PressTimeSec + 0.005, maxPrevRel);
+                        double upperSafe = Math.Max(prev.PressTimeSec + 0.0005, h.PressTimeSec - 0.0005);
+                        double clamped = Math.Min(upperSafe, Math.Max(prev.PressTimeSec + 0.005, maxPrevRel));
                         hits[prevIdx] = new PlannedHit
                         {
                             ActionIndex = prev.ActionIndex,
@@ -932,58 +1043,127 @@ namespace AdofaiSimHand.Core.Planner
         }
 
         /// <summary>
-        /// Projects a cached 1.0x fingering plan onto a target playback speed (e.g. 0.5x practice)
+        /// Projects a cached 1.0x fingering plan onto a target playback speed (e.g. 0.5x practice or 2.0x speed-trial)
         /// preserving 100% identical Hands, Actuators, and Keys while scaling real-time timestamps
-        /// and re-checking real-time physical hold/cooldown safety!
+        /// and re-checking BOTH physical key cooldown AND actuator occupancy / slide whitelist / switch-time safety!
         /// </summary>
-        private static FingeringPlan ProjectSpeedFromCached1x(FingeringPlan base1x, PlannerSettings settings, Key16Layout layout)
+        private static FingeringPlan ProjectSpeedFromCached1x(
+            FingeringPlan base1x,
+            PlannerSettings settings,
+            Key16Layout layout,
+            IReadOnlyList<ConfigValidationIssue> currentConfigIssues)
         {
             double speed = Math.Max(0.05, settings.PlaybackSpeed);
             double minHoldSec = settings.MinHoldMs / 1000.0;
-            double nomHoldSec = settings.NominalHoldMs / 1000.0;
             double maxHoldSec = settings.MaxHoldMs / 1000.0;
             double keyCooldownSec = settings.MinKeyResetCooldownMs / 1000.0;
+            double actSwitchSec = settings.MinActuatorSwitchMs / 1000.0;
 
             var projectedHits = new List<PlannedHit>(base1x.Hits.Count);
             var diagnostics = new List<ConflictDiagnostic>(base1x.Diagnostics);
-            var lastEndByKey = new Dictionary<VirtualKeyCode, double>();
+            var keyHistory = new Dictionary<VirtualKeyCode, List<ActiveOccupant>>();
+            var actuatorHistory = new Dictionary<ActuatorId, List<ActiveOccupant>>();
+            int currentChordGroupId = int.MinValue;
+            var usedSlotsThisChord = new HashSet<int>();
+            var usedActuatorsThisChord = new HashSet<ActuatorId>();
 
             for (int i = 0; i < base1x.Hits.Count; i++)
             {
                 var h = base1x.Hits[i];
+                if (h.ChordGroupId != currentChordGroupId)
+                {
+                    currentChordGroupId = h.ChordGroupId;
+                    usedSlotsThisChord.Clear();
+                    usedActuatorsThisChord.Clear();
+                }
+
                 double pressSec = h.TargetTime1xSec / speed;
+                double baseOrdinaryDur = Math.Max(minHoldSec, h.ReleaseTime1xSec - h.TargetTime1xSec);
                 double relSec = h.IsMandatoryHold
                     ? Math.Max(pressSec + minHoldSec, h.ReleaseTime1xSec / speed)
-                    : Math.Min(pressSec + maxHoldSec, Math.Max(pressSec + minHoldSec, pressSec + Math.Min(nomHoldSec, h.ReleaseTime1xSec - h.TargetTime1xSec)));
+                    : Math.Min(pressSec + maxHoldSec, Math.Max(pressSec + minHoldSec, pressSec + baseOrdinaryDur));
 
                 bool exec = h.IsExecutable;
                 string warn = h.DiagnosticWarning;
 
-                if (exec && lastEndByKey.TryGetValue(h.PhysicalKey, out double prevRel))
+                if (exec)
                 {
-                    if (pressSec < prevRel + keyCooldownSec - 1e-6)
+                    bool permitShortening = settings.AllowHoldShorteningForFeasibility;
+                    List<ActiveOccupant> keyShortenTargets = null;
+                    bool keyOk = !usedSlotsThisChord.Contains(h.SlotIndex)
+                        && CheckKeyFeasible(keyHistory, h.PhysicalKey, pressSec, keyCooldownSec, minHoldSec, permitShortening, out keyShortenTargets);
+
+                    if (!keyOk)
                     {
-                        // At >1.0x speed, check if previous ordinary hold can be safely clamped, otherwise flag real-time conflict
-                        var prevHit = projectedHits.FindLast(x => x.PhysicalKey == h.PhysicalKey && x.IsExecutable);
-                        if (prevHit != null && !prevHit.IsMandatoryHold && settings.AllowHoldShorteningForFeasibility
-                            && pressSec - keyCooldownSec >= prevHit.PressTimeSec + minHoldSec - 1e-6)
+                        exec = false;
+                        warn = $"在 {speed:F2}x 倍速下键 {h.KeyLabel} 实时冷却冲突（最小回弹冷却 {settings.MinKeyResetCooldownMs:F1}ms，无法安全压缩或受长按占用）。";
+                        diagnostics.Add(new ConflictDiagnostic
                         {
-                            int pi = projectedHits.LastIndexOf(prevHit);
-                            double clampedRel = pressSec - keyCooldownSec;
-                            projectedHits[pi] = CloneWithNewRelease(prevHit, clampedRel, speed);
-                            lastEndByKey[h.PhysicalKey] = clampedRel;
+                            TileIndex = h.TileIndex,
+                            ActionIndex = h.ActionIndex,
+                            Code = "SPEED_PROJECTED_COOLDOWN_CONFLICT",
+                            Message = warn
+                        });
+                    }
+                    else
+                    {
+                        bool chordActuatorOk = true;
+                        if (usedActuatorsThisChord.Contains(h.ResolvedActuator))
+                        {
+                            chordActuatorOk = false;
+                            foreach (int sIdx in usedSlotsThisChord)
+                            {
+                                if (layout.AllowedActuatorPairs.Any(r => r.Matches(h.ResolvedActuator, sIdx, h.SlotIndex, allowSimultaneousOnly: true)))
+                                {
+                                    chordActuatorOk = true;
+                                    break;
+                                }
+                            }
                         }
-                        else
+
+                        List<ActiveOccupant> actShortenTargets = null;
+                        bool actOk = chordActuatorOk
+                            && CheckActuatorFeasible(actuatorHistory, layout, h.ResolvedActuator, h.SlotIndex, pressSec, actSwitchSec, minHoldSec, permitShortening, out actShortenTargets, out _);
+
+                        if (!actOk)
                         {
                             exec = false;
-                            warn = $"在 {speed:F2}x 倍速下键 {h.KeyLabel} 实时冷却冲突（间距 {(pressSec - prevRel) * 1000:F1}ms < {settings.MinKeyResetCooldownMs:F1}ms）。";
+                            warn = $"在 {speed:F2}x 倍速下施力部位 {h.ResolvedActuator}（键 {h.KeyLabel}）在 {pressSec * 1000:F1}ms 发生同指重叠或换指冷却不足（最小换指 {settings.MinActuatorSwitchMs:F1}ms），已禁止自动执行。";
                             diagnostics.Add(new ConflictDiagnostic
                             {
                                 TileIndex = h.TileIndex,
                                 ActionIndex = h.ActionIndex,
-                                Code = "SPEED_PROJECTED_COOLDOWN_CONFLICT",
+                                Code = "SPEED_PROJECTED_ACTUATOR_CONFLICT",
                                 Message = warn
                             });
+                        }
+                        else
+                        {
+                            // Commit required ordinary-key shortenings ONLY after both key & actuator checks succeed!
+                            if (keyShortenTargets != null)
+                            {
+                                double targetRel = pressSec - keyCooldownSec;
+                                foreach (var kt in keyShortenTargets)
+                                {
+                                    if (!kt.IsMandatoryHold && targetRel < kt.ReleaseTimeSec)
+                                    {
+                                        kt.ReleaseTimeSec = targetRel;
+                                        projectedHits[kt.HitListIndex] = CloneWithNewRelease(projectedHits[kt.HitListIndex], targetRel, speed);
+                                    }
+                                }
+                            }
+                            if (actShortenTargets != null)
+                            {
+                                double targetRel = pressSec - actSwitchSec;
+                                foreach (var at in actShortenTargets)
+                                {
+                                    if (!at.IsMandatoryHold && targetRel < at.ReleaseTimeSec)
+                                    {
+                                        at.ReleaseTimeSec = targetRel;
+                                        projectedHits[at.HitListIndex] = CloneWithNewRelease(projectedHits[at.HitListIndex], targetRel, speed);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -992,6 +1172,7 @@ namespace AdofaiSimHand.Core.Planner
                 // so Async SkyHookEvent KeyReleased timestamps match the exact projected release moment at 0.5x/1.5x/2.0x!
                 double projectedRel1x = h.IsMandatoryHold ? h.ReleaseTime1xSec : relSec * speed;
 
+                int addedIdx = projectedHits.Count;
                 projectedHits.Add(new PlannedHit
                 {
                     ActionIndex = h.ActionIndex,
@@ -1019,7 +1200,23 @@ namespace AdofaiSimHand.Core.Planner
                 });
 
                 if (exec)
-                    lastEndByKey[h.PhysicalKey] = relSec;
+                {
+                    var occ = new ActiveOccupant
+                    {
+                        HitListIndex = addedIdx,
+                        SlotIndex = h.SlotIndex,
+                        PhysicalKey = h.PhysicalKey,
+                        Actuator = h.ResolvedActuator,
+                        PressTimeSec = pressSec,
+                        ReleaseTimeSec = relSec,
+                        IsMandatoryHold = h.IsMandatoryHold,
+                        TabubId = h.TabubId
+                    };
+                    AddOccupant(keyHistory, h.PhysicalKey, occ);
+                    AddOccupant(actuatorHistory, h.ResolvedActuator, occ);
+                    usedSlotsThisChord.Add(h.SlotIndex);
+                    usedActuatorsThisChord.Add(h.ResolvedActuator);
+                }
             }
 
             EnforceFinalKeyPairingInvariants(projectedHits, minHoldSec, keyCooldownSec, speed);
@@ -1034,7 +1231,7 @@ namespace AdofaiSimHand.Core.Planner
                 Events = BuildScheduledEvents(projectedHits),
                 UnsupportedSegments = base1x.UnsupportedSegments,
                 Diagnostics = diagnostics,
-                ConfigIssues = base1x.ConfigIssues,
+                ConfigIssues = currentConfigIssues ?? base1x.ConfigIssues,
                 DistinctKeysUsedCount = base1x.DistinctKeysUsedCount
             };
         }

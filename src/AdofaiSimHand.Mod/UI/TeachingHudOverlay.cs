@@ -334,6 +334,21 @@ namespace AdofaiSimHand.Mod.UI
             }
         }
 
+        public void ReleaseAllVisualHeld()
+        {
+            if (!_built) return;
+            for (int i = 0; i < 16; i++)
+            {
+                if (_cells[i] != null)
+                    _cells[i].LogicalHeld = false;
+            }
+            for (int i = 0; i < _rainPool.Count; i++)
+            {
+                if (_rainPool[i].Active && _rainPool[i].Rising)
+                    _rainPool[i].Rising = false;
+            }
+        }
+
         /// <summary>Event-driven press notification (never drops counts even on sub-frame 60 FPS presses).</summary>
         public void NotifyKeyEdge(int slotIndex, bool pressed, float minFlashSec, bool spawnRain)
         {
@@ -525,7 +540,8 @@ namespace AdofaiSimHand.Mod.UI
                 string judgedStr = tel.GameJudgedAbsErrorP95Ms.HasValue
                     ? $"判定P95 {tel.GameJudgedAbsErrorP95Ms.Value:0.0}ms"
                     : $"判定未知({tel.UnknownGameJudgmentCount})";
-                _subStatsText.text = $"遥测: 已发 {tel.DispatchedKeyDowns} | 迟弃 {tel.DroppedLateCount} | 拦截不可行 {tel.BlockedInfeasibleCount} | 派发P95 {tel.DispatchAbsErrorP95Ms:0.0}ms | Max {tel.DispatchAbsErrorMaxMs:0.0}ms | {judgedStr}";
+                string failStr = tel.SendFailedKeyDownCount > 0 ? $" | 发送失败 {tel.SendFailedKeyDownCount}" : "";
+                _subStatsText.text = $"遥测: 已发 {tel.DispatchedKeyDowns}{failStr} | 迟弃 {tel.DroppedLateCount} | 拦截不可行 {tel.BlockedInfeasibleCount} | 派发P95 {tel.DispatchAbsErrorP95Ms:0.0}ms | Max {tel.DispatchAbsErrorMaxMs:0.0}ms | {judgedStr}";
             }
 
             _warningText.text = extraWarning ?? "";

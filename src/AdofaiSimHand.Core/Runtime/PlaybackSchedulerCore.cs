@@ -11,22 +11,28 @@ namespace AdofaiSimHand.Core.Runtime
         Dispatched = 0,
         DroppedLate = 1,
         BlockedInfeasible = 2,
-        EmergencyReleased = 3
+        EmergencyReleased = 3,
+        SendFailed = 4
     }
 
     public sealed class DispatchedKeyEvent
     {
         public int GenerationId { get; init; }
         public ScheduledKeyEvent SourceEvent { get; init; }
-        public DispatchStatus Status { get; init; }
+        public DispatchStatus Status { get; internal set; }
         /// <summary>Clock 1: Theoretical planned target time (seconds).</summary>
         public double PlannedTimeSec { get; init; }
-        /// <summary>Clock 2: Actual host dispatch time (seconds).</summary>
+        /// <summary>Clock 2: Actual host dispatch time without lead-compensation bias (seconds).</summary>
         public double DispatchedTimeSec { get; init; }
-        /// <summary>Clock 3: Game-observed judgment timestamp (null = Unknown).</summary>
+        /// <summary>Song clock when the game's hit callback ran (distinct from judged input timestamp; null if not observed).</summary>
+        public double? CallbackObservedTimeSec { get; set; }
+        /// <summary>Clock 3: Game-judged input timestamp (null = Unknown when not derivable from game judgment data).</summary>
         public double? GameJudgedTimeSec { get; set; }
 
         public double DispatchLatenessMs => (DispatchedTimeSec - PlannedTimeSec) * 1000.0;
+        public double? CallbackObservedOffsetMs => CallbackObservedTimeSec.HasValue
+            ? (CallbackObservedTimeSec.Value - PlannedTimeSec) * 1000.0
+            : (double?)null;
         public double? GameJudgedOffsetMs => GameJudgedTimeSec.HasValue
             ? (GameJudgedTimeSec.Value - PlannedTimeSec) * 1000.0
             : (double?)null;
@@ -47,6 +53,7 @@ namespace AdofaiSimHand.Core.Runtime
         public int GenerationId { get; init; }
         public int DispatchedKeyDowns { get; init; }
         public int DispatchedKeyUps { get; init; }
+        public int SendFailedKeyDownCount { get; init; }
         public int DroppedLateCount { get; init; }
         public int BlockedInfeasibleCount { get; init; }
         public int DuplicateActionDownCount { get; init; }
@@ -227,16 +234,23 @@ namespace AdofaiSimHand.Core.Runtime
         /// <summary>
         /// Advances the scheduler to currentTimeSec and returns ALL due events in strict chronological order
         /// (KeyUp strictly before KeyDown at equal timestamps).
+        /// When frame-lead compensation is applied to currentTimeSec, pass the uncompensated song clock as actualClockSec
+        /// so DispatchedTimeSec and MaxLateDispatchMs reflect real timing rather than lead-shifted timing.
         /// </summary>
-        public IReadOnlyList<DispatchedKeyEvent> Step(double currentTimeSec, bool enforceAutoExecutableGate = false)
+        public IReadOnlyList<DispatchedKeyEvent> Step(
+            double currentTimeSec,
+            bool enforceAutoExecutableGate = false,
+            double? actualClockSec = null)
         {
             if (!_isActive || _plan == null)
                 return Array.Empty<DispatchedKeyEvent>();
 
+            double observedClock = actualClockSec ?? currentTimeSec;
+
             // Detect backward clock jump (pause rewind / scrub / restart) -> invalidate stale queue!
             if (!double.IsNaN(_lastClockSec) && currentTimeSec < _lastClockSec - RewindDetectionEpsilonSec)
             {
-                return InvalidateAndReleaseAll(currentTimeSec);
+                return InvalidateAndReleaseAll(observedClock);
             }
             _lastClockSec = currentTimeSec;
 
@@ -267,7 +281,7 @@ namespace AdofaiSimHand.Core.Runtime
                             SourceEvent = ev,
                             Status = DispatchStatus.BlockedInfeasible,
                             PlannedTimeSec = ev.TargetTimeSec,
-                            DispatchedTimeSec = currentTimeSec,
+                            DispatchedTimeSec = observedClock,
                             GameJudgedTimeSec = null
                         };
                         _telemetryLog.Add(blocked);
@@ -276,7 +290,7 @@ namespace AdofaiSimHand.Core.Runtime
                         continue;
                     }
 
-                    double latenessMs = (currentTimeSec - ev.TargetTimeSec) * 1000.0;
+                    double latenessMs = (observedClock - ev.TargetTimeSec) * 1000.0;
                     if (MaxLateDispatchMs > 0 && latenessMs > MaxLateDispatchMs)
                     {
                         _skippedOrBlockedActions.Add(ev.ActionIndex);
@@ -286,7 +300,7 @@ namespace AdofaiSimHand.Core.Runtime
                             SourceEvent = ev,
                             Status = DispatchStatus.DroppedLate,
                             PlannedTimeSec = ev.TargetTimeSec,
-                            DispatchedTimeSec = currentTimeSec,
+                            DispatchedTimeSec = observedClock,
                             GameJudgedTimeSec = null
                         };
                         _telemetryLog.Add(dropped);
@@ -313,8 +327,8 @@ namespace AdofaiSimHand.Core.Runtime
                                 ChordGroupId = prevHeld.ChordGroupId,
                                 TabubId = prevHeld.TabubId,
                                 Kind = ScheduledKeyEventKind.KeyUp,
-                                TargetTimeSec = currentTimeSec,
-                                TargetTime1xSec = prevHeld.TargetTime1xSec,
+                                TargetTimeSec = observedClock,
+                                TargetTime1xSec = Math.Max(prevHeld.TargetTime1xSec, ev.TargetTime1xSec - 0.001),
                                 Hand = prevHeld.Hand,
                                 SlotIndex = prevHeld.SlotIndex,
                                 PhysicalKey = prevHeld.PhysicalKey,
@@ -323,8 +337,8 @@ namespace AdofaiSimHand.Core.Runtime
                                 IsExecutable = true
                             },
                             Status = DispatchStatus.EmergencyReleased,
-                            PlannedTimeSec = currentTimeSec,
-                            DispatchedTimeSec = currentTimeSec,
+                            PlannedTimeSec = observedClock,
+                            DispatchedTimeSec = observedClock,
                             GameJudgedTimeSec = null
                         };
                         emitted.Add(safetyUp);
@@ -337,7 +351,7 @@ namespace AdofaiSimHand.Core.Runtime
                         SourceEvent = ev,
                         Status = DispatchStatus.Dispatched,
                         PlannedTimeSec = ev.TargetTimeSec,
-                        DispatchedTimeSec = currentTimeSec,
+                        DispatchedTimeSec = observedClock,
                         GameJudgedTimeSec = null
                     };
                     _telemetryLog.Add(dispatched);
@@ -360,7 +374,7 @@ namespace AdofaiSimHand.Core.Runtime
                         SourceEvent = ev,
                         Status = DispatchStatus.Dispatched,
                         PlannedTimeSec = ev.TargetTimeSec,
-                        DispatchedTimeSec = currentTimeSec,
+                        DispatchedTimeSec = observedClock,
                         GameJudgedTimeSec = null
                     };
                     _telemetryLog.Add(dispatchedUp);
@@ -372,7 +386,38 @@ namespace AdofaiSimHand.Core.Runtime
             return emitted;
         }
 
+        /// <summary>
+        /// Reconciles a scheduler-emitted event whose OS input dispatch (e.g. Win32 SendInput) was rejected or failed,
+        /// so telemetry never counts failed sends as successful dispatches and future orphan KeyUps are suppressed.
+        /// </summary>
+        public bool MarkSendFailed(int actionIndex, bool isKeyDown)
+        {
+            var kind = isKeyDown ? ScheduledKeyEventKind.KeyDown : ScheduledKeyEventKind.KeyUp;
+            for (int i = _telemetryLog.Count - 1; i >= 0; i--)
+            {
+                var item = _telemetryLog[i];
+                if (item.SourceEvent.Kind == kind &&
+                    item.SourceEvent.ActionIndex == actionIndex &&
+                    item.Status == DispatchStatus.Dispatched)
+                {
+                    item.Status = DispatchStatus.SendFailed;
+                    if (isKeyDown)
+                    {
+                        _skippedOrBlockedActions.Add(actionIndex);
+                        if (_heldKeys.TryGetValue(item.SourceEvent.PhysicalKey, out var held) && held.ActionIndex == actionIndex)
+                            _heldKeys.Remove(item.SourceEvent.PhysicalKey);
+                    }
+                    _telemetryRevision++;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public bool RecordGameJudgment(int actionIndex, double gameJudgedTimeSec)
+            => RecordGameJudgmentObservation(actionIndex, gameJudgedTimeSec, null);
+
+        public bool RecordGameJudgmentObservation(int actionIndex, double? trueGameJudgedTimeSec, double? callbackObservedTimeSec)
         {
             for (int i = _telemetryLog.Count - 1; i >= 0; i--)
             {
@@ -381,9 +426,10 @@ namespace AdofaiSimHand.Core.Runtime
                     item.SourceEvent.ActionIndex == actionIndex &&
                     item.Status == DispatchStatus.Dispatched)
                 {
-                    if (!item.GameJudgedTimeSec.HasValue)
+                    if (!item.GameJudgedTimeSec.HasValue && !item.CallbackObservedTimeSec.HasValue)
                     {
-                        item.GameJudgedTimeSec = gameJudgedTimeSec;
+                        item.CallbackObservedTimeSec = callbackObservedTimeSec;
+                        item.GameJudgedTimeSec = trueGameJudgedTimeSec;
                         _telemetryRevision++;
                         return true;
                     }
@@ -400,7 +446,7 @@ namespace AdofaiSimHand.Core.Runtime
 
             var dispatchAbsErrors = new List<double>();
             var judgedAbsErrors = new List<double>();
-            int downs = 0, ups = 0, dropped = 0, blocked = 0, knownJudged = 0, unknownJudged = 0;
+            int downs = 0, ups = 0, sendFailed = 0, dropped = 0, blocked = 0, knownJudged = 0, unknownJudged = 0;
 
             foreach (var rec in _telemetryLog)
             {
@@ -420,6 +466,7 @@ namespace AdofaiSimHand.Core.Runtime
                             unknownJudged++;
                         }
                     }
+                    else if (rec.Status == DispatchStatus.SendFailed) sendFailed++;
                     else if (rec.Status == DispatchStatus.DroppedLate) dropped++;
                     else if (rec.Status == DispatchStatus.BlockedInfeasible) blocked++;
                 }
@@ -434,6 +481,7 @@ namespace AdofaiSimHand.Core.Runtime
                 GenerationId = _generationId,
                 DispatchedKeyDowns = downs,
                 DispatchedKeyUps = ups,
+                SendFailedKeyDownCount = sendFailed,
                 DroppedLateCount = dropped,
                 BlockedInfeasibleCount = blocked,
                 DuplicateActionDownCount = _duplicateActionDowns,

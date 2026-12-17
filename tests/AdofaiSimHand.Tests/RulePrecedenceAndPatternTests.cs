@@ -151,5 +151,67 @@ namespace AdofaiSimHand.Tests
                 new[] { HandSide.Right, HandSide.Left, HandSide.Right, HandSide.Left, HandSide.Right, HandSide.Left },
                 plan.Hits.Select(h => h.AssignedHand).ToArray());
         }
+
+        [Fact]
+        public void BurstSplit_RightStart16HitsPlusTwoSingles_AlternatesRelativelyToFinalSplitChunk()
+        {
+            // Regression for review #02: Right start, 0..300ms (16 hits @ 20ms, 200 BPM) + 410ms + 520ms -> Right 8, Left 8, Right 1, Left 1.
+            var times = Enumerable.Range(0, 16).Select(i => i * 20.0).Concat(new[] { 410.0, 520.0 }).ToArray();
+            var tiles = times.Select((t, i) => new TileEvent
+            {
+                TileIndex = i + 1,
+                HitTime1xSec = t / 1000.0,
+                TileBpm = 200.0,
+                BeatNumber = t * 200.0 / 60000.0
+            }).ToArray();
+            var chart = new ChartTimeline
+            {
+                ChartName = "BurstParity",
+                BaseBpm = 200.0,
+                Tiles = tiles,
+                ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 200.0)
+            };
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Right,
+                MaxIndexBpm = 700.0
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            Assert.True(plan.CanAutoExecute);
+            Assert.Equal(18, plan.Hits.Count);
+            for (int i = 0; i < 8; i++) Assert.Equal(HandSide.Right, plan.Hits[i].AssignedHand);
+            for (int i = 8; i < 16; i++) Assert.Equal(HandSide.Left, plan.Hits[i].AssignedHand);
+            Assert.Equal(HandSide.Right, plan.Hits[16].AssignedHand);
+            Assert.Equal(HandSide.Left, plan.Hits[17].AssignedHand);
+            Assert.Contains("Alternate", plan.Hits[16].SelectionReason);
+        }
+
+        [Fact]
+        public void LongUniformSlowStream_6000Notes_AlternatesCleanlyInLinearTime()
+        {
+            // Regression for O(N^2) DetectProtectedRepeatGaps on >400ms uniform streams
+            const int n = 6000;
+            var tiles = new TileEvent[n];
+            for (int i = 0; i < n; i++)
+            {
+                tiles[i] = new TileEvent
+                {
+                    TileIndex = i + 1,
+                    HitTime1xSec = i * 0.500,
+                    TileBpm = 120.0,
+                    BeatNumber = i * 1.0
+                };
+            }
+            var chart = new ChartTimeline { ChartName = "LongSlow", BaseBpm = 120.0, Tiles = tiles, ChartFingerprint = "LS6K" };
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var plan = new Human16KPlanner().Plan(chart, layout, new PlannerSettings { StartingHand = HandSide.Left, EnablePatternDetection = true });
+
+            Assert.True(plan.CanAutoExecute);
+            Assert.Equal(n, plan.Hits.Count);
+            for (int i = 1; i < 20; i++)
+                Assert.NotEqual(plan.Hits[i - 1].AssignedHand, plan.Hits[i].AssignedHand);
+        }
     }
 }

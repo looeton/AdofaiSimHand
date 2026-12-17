@@ -207,20 +207,47 @@ namespace AdofaiSimHand.Mod
             }
         }
 
-        public static List<TileOverrideRule> LoadChartOverrides(string modDir, string chartFingerprint)
+        public static List<TileOverrideRule> LoadChartOverrides(string modDir, string chartFingerprint, string legacyFingerprint = null)
         {
             if (string.IsNullOrWhiteSpace(chartFingerprint)) return new List<TileOverrideRule>();
-            string path = Path.Combine(modDir, "Overrides", chartFingerprint + ".json");
-            if (!File.Exists(path)) return new List<TileOverrideRule>();
-            try
+            string dir = Path.Combine(modDir, "Overrides");
+            string path = Path.Combine(dir, chartFingerprint + ".json");
+            if (File.Exists(path))
             {
-                var list = JsonConvert.DeserializeObject<List<TileOverrideRule>>(File.ReadAllText(path));
-                return list ?? new List<TileOverrideRule>();
+                try
+                {
+                    var list = JsonConvert.DeserializeObject<List<TileOverrideRule>>(File.ReadAllText(path));
+                    return list ?? new List<TileOverrideRule>();
+                }
+                catch
+                {
+                    return new List<TileOverrideRule>();
+                }
             }
-            catch
+
+            // Seamlessly migrate legacy v1 override files created before TileBpm & BeatNumber joined ChartFingerprint
+            if (!string.IsNullOrWhiteSpace(legacyFingerprint) &&
+                !string.Equals(legacyFingerprint, chartFingerprint, StringComparison.Ordinal))
             {
-                return new List<TileOverrideRule>();
+                string legacyPath = Path.Combine(dir, legacyFingerprint + ".json");
+                if (File.Exists(legacyPath))
+                {
+                    try
+                    {
+                        var list = JsonConvert.DeserializeObject<List<TileOverrideRule>>(File.ReadAllText(legacyPath))
+                            ?? new List<TileOverrideRule>();
+                        SaveChartOverrides(modDir, chartFingerprint, list);
+                        Main.Log($"[Overrides] Migrated legacy overrides {legacyFingerprint} -> {chartFingerprint} ({list.Count} rules).");
+                        return list;
+                    }
+                    catch
+                    {
+                        return new List<TileOverrideRule>();
+                    }
+                }
             }
+
+            return new List<TileOverrideRule>();
         }
 
         public static void SaveChartOverrides(string modDir, string chartFingerprint, List<TileOverrideRule> rules)
