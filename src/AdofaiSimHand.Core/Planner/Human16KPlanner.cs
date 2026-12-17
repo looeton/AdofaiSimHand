@@ -436,8 +436,17 @@ namespace AdofaiSimHand.Core.Planner
                                 && (desiredHand == HandSide.Left ? leftUsedInTabub : rightUsedInTabub) >= explicitHandCap.Value;
                             if (forcedKey.HasValue)
                             {
-                                diagCode = "OVERRIDE_KEY_CONFLICT";
-                                diagMsg = $"砖 #{act.TileIndex} 局部覆写键 {VirtualKeyCodeInfo.ToShortLabel(forcedKey.Value)} 在 {pressTimeSec * 1000:F1}ms 与长按/冷却/有效键池硬约束冲突，无可行解。";
+                                var forcedSlot = layout.FindSlotByPhysicalKey(forcedKey.Value);
+                                if (handLocked && forcedSlot != null && forcedSlot.Hand != desiredHand)
+                                {
+                                    diagCode = "OVERRIDE_KEY_HAND_CONFLICT";
+                                    diagMsg = $"砖 #{act.TileIndex} 局部覆写冲突：强制手 ({desiredHand}) 与强制键 {VirtualKeyCodeInfo.ToShortLabel(forcedKey.Value)}（所属 {forcedSlot.Hand}）互相矛盾，已禁止自动执行。";
+                                }
+                                else
+                                {
+                                    diagCode = "OVERRIDE_KEY_CONFLICT";
+                                    diagMsg = $"砖 #{act.TileIndex} 局部覆写键 {VirtualKeyCodeInfo.ToShortLabel(forcedKey.Value)} 在 {pressTimeSec * 1000:F1}ms 与长按/冷却/有效键池硬约束冲突，无可行解。";
+                                }
                             }
                             else if (hitCapConflict)
                             {
@@ -817,11 +826,11 @@ namespace AdofaiSimHand.Core.Planner
             if (forcedKey.HasValue)
             {
                 var forcedSlot = layout.FindSlotByPhysicalKey(forcedKey.Value);
-                if (forcedSlot != null)
+                if (forcedSlot != null && (!handLocked || forcedSlot.Hand == primaryHand))
                 {
                     result.Add((forcedSlot, forcedSlot.Hand == primaryHand, true));
                 }
-                // Hard override on a specific physical key: do NOT silently swap to another key!
+                // Hard override on a specific physical key: never silently swap keys or violate ForceHand!
                 return result;
             }
 

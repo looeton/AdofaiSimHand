@@ -36,8 +36,11 @@ namespace AdofaiSimHand.Core.Chart
             UnsupportedSegment activeFreeRoam = null;
 
             // Tiles whose hit is already consumed automatically by releasing a preceding mandatory hold
-            // (verified in ADOFAI scrPlayer.UpdateHoldBehavior IL: release hits nextfloor iff !_nextTileIsHold).
+            // (verified in ADOFAI scrPlayer.UpdateHoldBehavior & scrPlanet.SwitchChosen IL:
+            // releasing hold calls Hit() -> tapsOnThisFloor++, consuming the whole tile when effective tapCount <= 1,
+            // including MultiTapBehaviorMode.HitOnce, or crediting 1 tap when Normal multitap requires >= 2 taps).
             var consumedByHoldRelease = new HashSet<int>();
+            var holdReleaseTapCredits = new Dictionary<int, int>();
 
             for (int i = 0; i < tiles.Count; i++)
             {
@@ -88,6 +91,11 @@ namespace AdofaiSimHand.Core.Chart
                 int tapCount = (rules.MultiTapBehavior == MultiTapBehaviorMode.Normal && tile.TapsNeeded > 1)
                     ? tile.TapsNeeded
                     : 1;
+                if (holdReleaseTapCredits.TryGetValue(tile.TileIndex, out int holdCredit))
+                {
+                    tapCount -= holdCredit;
+                    if (tapCount <= 0) continue;
+                }
 
                 if (tile.IsHold && tile.HoldEndTime1xSec > tile.HitTime1xSec + 1e-6)
                 {
@@ -116,16 +124,23 @@ namespace AdofaiSimHand.Core.Chart
                             });
                         }
 
-                        // Find next non-midspin tile: if it lands at the hold endpoint and is NOT itself a hold or multi-tap,
-                        // releasing this hold automatically consumes that tile in ADOFAI (UpdateHoldBehavior -> Hit).
+                        // Find next non-midspin tile: if it lands at the hold endpoint and is NOT itself a hold,
+                        // releasing this hold automatically calls Hit() -> SwitchChosen (tapsOnThisFloor++) in ADOFAI.
+                        // Under MultiTapBehaviorMode.HitOnce, even TapsNeeded > 1 only needs 1 hit, so release consumes it completely!
                         for (int j = i + 1; j < tiles.Count; j++)
                         {
                             var nxt = tiles[j];
                             if (nxt.IsMidspin) continue;
-                            if (!nxt.IsAutoPlay && !nxt.IsFreeRoam && !nxt.IsHold && nxt.TapsNeeded <= 1 &&
+                            if (!nxt.IsAutoPlay && !nxt.IsFreeRoam && !nxt.IsHold &&
                                 Math.Abs(nxt.HitTime1xSec - tile.HoldEndTime1xSec) <= rules.HoldEndDedupToleranceSec)
                             {
-                                consumedByHoldRelease.Add(nxt.TileIndex);
+                                int nxtEffectiveTaps = (rules.MultiTapBehavior == MultiTapBehaviorMode.Normal && nxt.TapsNeeded > 1)
+                                    ? nxt.TapsNeeded
+                                    : 1;
+                                if (nxtEffectiveTaps <= 1)
+                                    consumedByHoldRelease.Add(nxt.TileIndex);
+                                else
+                                    holdReleaseTapCredits[nxt.TileIndex] = 1;
                             }
                             break;
                         }

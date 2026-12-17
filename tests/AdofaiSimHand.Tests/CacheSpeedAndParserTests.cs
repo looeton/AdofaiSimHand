@@ -250,5 +250,61 @@ namespace AdofaiSimHand.Tests
             Assert.False(p6First.CanAutoExecute);
             Assert.True(p1Second.CanAutoExecute);
         }
+
+        [Fact]
+        public void PlannerCache_TracksReleaseSpread_ReverseStep_FractionalBpm_AndHighPrecisionReplanSpeed()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+
+            ChartTimeline MakeChart(params double[] ms)
+            {
+                var tiles = ms.Select((t, i) => new TileEvent
+                {
+                    TileIndex = i + 1,
+                    HitTime1xSec = t / 1000.0,
+                    TileBpm = 200,
+                    BeatNumber = t * 200.0 / 60000.0
+                }).ToArray();
+                return new ChartTimeline { BaseBpm = 200, Tiles = tiles, ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 200) };
+            }
+
+            // 1) TogetherReleaseSpreadMs 0 -> 8
+            var burst = MakeChart(0, 20, 40);
+            var eng1 = new Human16KPlanner();
+            var s1 = new PlannerSettings { ReleaseMode = ReleaseMode.HandSwitchTogether, TogetherReleaseSpreadMs = 0 };
+            eng1.Plan(burst, layout, s1);
+            s1.TogetherReleaseSpreadMs = 8;
+            var warm1 = eng1.Plan(burst, layout, s1);
+            var fresh1 = new Human16KPlanner().Plan(burst, layout, s1);
+            Assert.Equal(fresh1.Hits.Select(h => h.ReleaseTimeSec), warm1.Hits.Select(h => h.ReleaseTimeSec));
+
+            // 2) ReverseReleaseStepMs 4 -> 12
+            var eng2 = new Human16KPlanner();
+            var s2 = new PlannerSettings { ReleaseMode = ReleaseMode.ModernReverse, ReverseReleaseStepMs = 4 };
+            eng2.Plan(burst, layout, s2);
+            s2.ReverseReleaseStepMs = 12;
+            var warm2 = eng2.Plan(burst, layout, s2);
+            var fresh2 = new Human16KPlanner().Plan(burst, layout, s2);
+            Assert.Equal(fresh2.Hits.Select(h => h.ReleaseTimeSec), warm2.Hits.Select(h => h.ReleaseTimeSec));
+
+            // 3) Fractional MaxIndexBpm 699.999 -> 700.001
+            var boundary = MakeChart(0, 60000.0 / 700.0);
+            var eng3 = new Human16KPlanner();
+            var s3 = new PlannerSettings { MaxIndexBpm = 699.999 };
+            eng3.Plan(boundary, layout, s3);
+            s3.MaxIndexBpm = 700.001;
+            var warm3 = eng3.Plan(boundary, layout, s3);
+            var fresh3 = new Human16KPlanner().Plan(boundary, layout, s3);
+            Assert.Equal(fresh3.Hits.Select(h => h.PhysicalKey), warm3.Hits.Select(h => h.PhysicalKey));
+
+            // 4) ReplanForCurrentSpeed 1.00003 -> 0.99997
+            var eng4 = new Human16KPlanner();
+            var s4 = new PlannerSettings { SpeedMode = SpeedPlanningMode.ReplanForCurrentSpeed, PlaybackSpeed = 1.00003 };
+            eng4.Plan(boundary, layout, s4);
+            s4.PlaybackSpeed = 0.99997;
+            var warm4 = eng4.Plan(boundary, layout, s4);
+            var fresh4 = new Human16KPlanner().Plan(boundary, layout, s4);
+            Assert.Equal(fresh4.Hits.Select(h => h.PhysicalKey), warm4.Hits.Select(h => h.PhysicalKey));
+        }
     }
 }

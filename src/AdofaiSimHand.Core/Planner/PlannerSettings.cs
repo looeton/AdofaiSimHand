@@ -176,12 +176,12 @@ namespace AdofaiSimHand.Core.Planner
             sb.Append("v").Append(RulesVersion)
               .Append("|SH:").Append((int)StartingHand)
               .Append("|SM:").Append((int)SpeedMode)
-              .Append("|MI:").Append(MaxIndexBpm.ToString("F2", inv))
-              .Append("|IR:").Append(FixedIdleResetMs.ToString("F2", inv))
-              .Append("|NR:").Append(NeverRollBpm.ToString("F2", inv))
-              .Append("|AR:").Append(AlwaysRollBpm.ToString("F2", inv))
-              .Append("|NI:").Append(NeverIndexBpm.ToString("F2", inv))
-              .Append("|AI:").Append(AlwaysIndexBpm.ToString("F2", inv))
+              .Append("|MI:").Append(MaxIndexBpm.ToString("G17", inv))
+              .Append("|IR:").Append(FixedIdleResetMs.ToString("G17", inv))
+              .Append("|NR:").Append(NeverRollBpm.ToString("G17", inv))
+              .Append("|AR:").Append(AlwaysRollBpm.ToString("G17", inv))
+              .Append("|NI:").Append(NeverIndexBpm.ToString("G17", inv))
+              .Append("|AI:").Append(AlwaysIndexBpm.ToString("G17", inv))
               .Append("|BR:").Append((int)BpmReference)
               .Append("|PD:").Append(EnablePatternDetection ? 1 : 0)
               .Append("|RP:").Append((int)RepeatPatternPolicy)
@@ -190,13 +190,15 @@ namespace AdofaiSimHand.Core.Planner
               .Append("|RO:").Append((int)RollingOrder)
               .Append("|RD:").Append((int)RollDirection)
               .Append("|RM:").Append((int)ReleaseMode)
-              .Append("|HB:").Append(HoldTimeBpm.ToString("F2", inv))
-              .Append("|MnH:").Append(MinHoldMs.ToString("F2", inv))
-              .Append("|MxH:").Append(MaxHoldMs.ToString("F2", inv))
-              .Append("|CD:").Append(MinKeyResetCooldownMs.ToString("F2", inv))
-              .Append("|AS:").Append(MinActuatorSwitchMs.ToString("F2", inv))
+              .Append("|HB:").Append(HoldTimeBpm.ToString("G17", inv))
+              .Append("|MnH:").Append(MinHoldMs.ToString("G17", inv))
+              .Append("|MxH:").Append(MaxHoldMs.ToString("G17", inv))
+              .Append("|CD:").Append(MinKeyResetCooldownMs.ToString("G17", inv))
+              .Append("|AS:").Append(MinActuatorSwitchMs.ToString("G17", inv))
+              .Append("|RS:").Append(ReverseReleaseStepMs.ToString("G17", inv))
+              .Append("|TS:").Append(TogetherReleaseSpreadMs.ToString("G17", inv))
               .Append("|HS:").Append(AllowHoldShorteningForFeasibility ? 1 : 0)
-              .Append("|HJ:").Append(EnableHumanJitter ? $"{JitterSigmaMs.ToString("F2", inv)}@{JitterSeed}" : "0");
+              .Append("|HJ:").Append(EnableHumanJitter ? $"{JitterSigmaMs.ToString("G17", inv)}@{JitterSeed}" : "0");
 
             if (TileOverrides != null && TileOverrides.Count > 0)
             {
@@ -225,6 +227,7 @@ namespace AdofaiSimHand.Core.Planner
         public string GameRulesToken { get; }
         public string PlannerSettingsHash { get; }
         public int QuantizedSpeedBps { get; } // 10000 = 1.0x; locked to 10000 under LockOriginal1x
+        public string ReplanSpeedToken { get; } // full double precision under ReplanForCurrentSpeed; "1" under LockOriginal1x
 
         public PlanCacheKey(
             ChartTimeline chart,
@@ -240,13 +243,17 @@ namespace AdofaiSimHand.Core.Planner
             AnatomyLayoutHash = layout?.ComputeAnatomyHash() ?? "NONE";
             GameRulesToken = (gameRules ?? new EffectiveGameRules()).ComputeHashToken();
             PlannerSettingsHash = (settings ?? new PlannerSettings()).ComputeSettingsHash();
-            QuantizedSpeedBps = settings != null && settings.SpeedMode == SpeedPlanningMode.ReplanForCurrentSpeed
+            bool replanSpeed = settings != null && settings.SpeedMode == SpeedPlanningMode.ReplanForCurrentSpeed;
+            QuantizedSpeedBps = replanSpeed
                 ? (int)Math.Round(settings.PlaybackSpeed * 10000.0)
                 : 10000;
+            ReplanSpeedToken = replanSpeed
+                ? settings.PlaybackSpeed.ToString("G17", CultureInfo.InvariantCulture)
+                : "1";
         }
 
         public string ToKeyString()
-            => $"{ChartFingerprint}|{KeyPoolHash}|{AnatomyLayoutHash}|{GameRulesToken}|{PlannerSettingsHash}|SPD{QuantizedSpeedBps}";
+            => $"{ChartFingerprint}|{KeyPoolHash}|{AnatomyLayoutHash}|{GameRulesToken}|{PlannerSettingsHash}|SPD{ReplanSpeedToken}";
 
         public bool Equals(PlanCacheKey other)
             => other != null && string.Equals(ToKeyString(), other.ToKeyString(), StringComparison.Ordinal);

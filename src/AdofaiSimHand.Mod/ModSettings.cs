@@ -250,19 +250,33 @@ namespace AdofaiSimHand.Mod
             return new List<TileOverrideRule>();
         }
 
-        public static void SaveChartOverrides(string modDir, string chartFingerprint, List<TileOverrideRule> rules)
+        public static bool SaveChartOverrides(string modDir, string chartFingerprint, List<TileOverrideRule> rules)
+            => SaveChartOverrides(modDir, chartFingerprint, rules, out _);
+
+        public static bool SaveChartOverrides(string modDir, string chartFingerprint, List<TileOverrideRule> rules, out string errorMessage)
         {
-            if (string.IsNullOrWhiteSpace(chartFingerprint)) return;
+            errorMessage = null;
+            if (string.IsNullOrWhiteSpace(chartFingerprint))
+            {
+                errorMessage = "谱面指纹为空，无法保存覆写。";
+                return false;
+            }
             try
             {
                 string dir = Path.Combine(modDir, "Overrides");
                 Directory.CreateDirectory(dir);
                 string path = Path.Combine(dir, chartFingerprint + ".json");
-                File.WriteAllText(path, JsonConvert.SerializeObject(rules ?? new List<TileOverrideRule>(), Formatting.Indented));
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, JsonConvert.SerializeObject(rules ?? new List<TileOverrideRule>(), Formatting.Indented));
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
+                return true;
             }
             catch (Exception ex)
             {
+                errorMessage = ex.Message;
                 Main.LogWarning("Failed to save chart overrides: " + ex.Message);
+                return false;
             }
         }
     }

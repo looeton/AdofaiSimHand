@@ -604,5 +604,49 @@ namespace AdofaiSimHand.Tests
             Assert.False(plan3x.CanAutoExecute);
             Assert.Contains(plan3x.Diagnostics, d => d.Code == "SPEED_PROJECTED_ACTUATOR_CONFLICT");
         }
+
+        [Fact]
+        public void ForcedHand_ConflictsWithOppositeHandForcedKey_ReportsConflictAndBlocksAutoExec()
+        {
+            // Regression for Round-3 #3: ForceHand=Left + ForcePhysicalKey=P (Right) MUST NOT succeed!
+            var chart = MakeBurstMs(new double[] { 0, 500 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings();
+            settings.TileOverrides.Add(new TileOverrideRule
+            {
+                StartTileIndex = 1,
+                EndTileIndex = 1,
+                ForceHand = HandSide.Left,
+                ForcePhysicalKey = VirtualKeyCode.P
+            });
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            Assert.False(plan.CanAutoExecute);
+            Assert.False(plan.Hits[0].IsExecutable);
+            Assert.Contains(plan.Diagnostics, d => d.Code == "OVERRIDE_KEY_HAND_CONFLICT" && d.TileIndex == 1);
+        }
+
+        [Fact]
+        public void HoldEndOnMultitapTile_HitOnceConsumesCompletely_NormalCreditsOneTap()
+        {
+            // Verified against ADOFAI scrPlanet.SwitchChosen IL: hold release triggers Hit() -> tapsOnThisFloor++.
+            var tiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, IsHold = true, HoldEndTime1xSec = 0.500, TileBpm = 120 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.500, TileBpm = 120, BeatNumber = 1.0, TapsNeeded = 2 }
+            };
+            var chart = new ChartTimeline { BaseBpm = 120, Tiles = tiles, ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 120) };
+
+            // HitOnce: hold release alone consumes the entire tile (1 action total, no extra KeyDown at 500ms)
+            var expHitOnce = TileToActionExpander.Expand(chart, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.Normal, MultiTapBehavior = MultiTapBehaviorMode.HitOnce });
+            Assert.Single(expHitOnce.Actions);
+            Assert.True(expHitOnce.Actions[0].IsMandatoryHold);
+
+            // Normal: hold release supplies 1 tap, leaving 1 additional tap at 500ms (2 actions total, NOT 3)
+            var expNormal = TileToActionExpander.Expand(chart, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.Normal, MultiTapBehavior = MultiTapBehaviorMode.Normal });
+            Assert.Equal(2, expNormal.Actions.Count);
+            Assert.Equal(1, expNormal.Actions[0].TileIndex);
+            Assert.Equal(2, expNormal.Actions[1].TileIndex);
+        }
     }
 }

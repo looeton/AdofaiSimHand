@@ -374,6 +374,72 @@ namespace AdofaiSimHand.Tests
         }
 
         [Fact]
+        public void CoachMatcher_SameFrameSlotOrder_AndRepeatedKeyAfterIncompleteChord_MatchCleanly()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var planner = new Human16KPlanner();
+
+            // 1) Right start, 0ms '=' (slot 5) + 10ms 'P' (slot 4), observed together at 12ms in slot order [P, '=']
+            var pFrame = planner.Plan(MakeTimesMs(0, 10), layout, new PlannerSettings { StartingHand = HandSide.Right });
+            var slotOrderKeys = pFrame.Hits.OrderBy(h => h.SlotIndex).Select(h => h.PhysicalKey).ToArray();
+
+            // 1a) Whole-frame batch API used by SimHandController
+            var mBatch = new LiveCoachMatcher();
+            mBatch.Reset(pFrame, layout);
+            mBatch.ObserveTimelineClock(0.012);
+            var batchFbs = mBatch.RecordRealPlayerFramePresses(slotOrderKeys, 0.012);
+            mBatch.ObserveTimelineClock(0.5);
+            Assert.All(batchFbs, fb => Assert.True(fb.Matched && fb.ExactKeyMatched));
+            Assert.Equal(2, mBatch.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(0, mBatch.RealPlayerStats.MissedRecommendedCount);
+            Assert.Equal(0, mBatch.RealPlayerStats.ExtraUnmatchedCount);
+
+            // 1b) Sequential same-timestamp RecordRealPlayerPress calls (slot order)
+            var mSeq = new LiveCoachMatcher();
+            mSeq.Reset(pFrame, layout);
+            mSeq.ObserveTimelineClock(0.012);
+            foreach (var vk in slotOrderKeys)
+                mSeq.RecordRealPlayerPress(vk, 0.012);
+            mSeq.ObserveTimelineClock(0.5);
+            Assert.Equal(2, mSeq.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(0, mSeq.RealPlayerStats.MissedRecommendedCount);
+            Assert.Equal(0, mSeq.RealPlayerStats.ExtraUnmatchedCount);
+
+            // 1c) 4-key dense 16ms frame in scrambled slot order (workshop 2939169081 regression)
+            var p4 = planner.Plan(MakeTimesMs(0, 4, 8, 12), layout, new PlannerSettings { StartingHand = HandSide.Right });
+            var slotOrder4 = p4.Hits.OrderBy(h => h.SlotIndex).Select(h => h.PhysicalKey).ToArray();
+            var m4Seq = new LiveCoachMatcher();
+            m4Seq.Reset(p4, layout);
+            m4Seq.ObserveTimelineClock(0.014);
+            foreach (var vk in slotOrder4)
+                m4Seq.RecordRealPlayerPress(vk, 0.014);
+            m4Seq.ObserveTimelineClock(0.5);
+            Assert.Equal(4, m4Seq.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(0, m4Seq.RealPlayerStats.MissedRecommendedCount);
+            Assert.Equal(0, m4Seq.RealPlayerStats.ExtraUnmatchedCount);
+
+            // 2) 0ms chord (2+E), 100ms forced Left (E): press 2 @ 0ms, miss E @ 0ms, press E @ 100ms -> MUST match Tile #2!
+            var tiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200, TapsNeeded = 2 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.100, TileBpm = 200, TapsNeeded = 1 }
+            };
+            var s = new PlannerSettings();
+            s.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 2, EndTileIndex = 2, ForceHand = HandSide.Left });
+            var pRep = planner.Plan(new ChartTimeline { BaseBpm = 200, Tiles = tiles, ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 200) }, layout, s);
+            Assert.Equal(pRep.Hits[1].PhysicalKey, pRep.Hits[2].PhysicalKey);
+
+            var mRep = new LiveCoachMatcher();
+            mRep.Reset(pRep, layout);
+            mRep.RecordRealPlayerPress(pRep.Hits[0].PhysicalKey, 0.0);
+            mRep.ObserveTimelineClock(0.100);
+            var fbRep = mRep.RecordRealPlayerPress(pRep.Hits[2].PhysicalKey, 0.100);
+            Assert.True(fbRep.Matched && fbRep.ExactKeyMatched);
+            Assert.Equal(2, fbRep.MatchedTileIndex);
+            Assert.Equal(0.0, fbRep.TimingOffsetMs, 3);
+        }
+
+        [Fact]
         public void Scheduler_LeadClockVsActualClock_MarkSendFailed_AndSeparateCallbackObservation()
         {
             // Regression for Mod #3 & #4:

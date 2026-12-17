@@ -51,6 +51,8 @@ namespace AdofaiSimHand.Mod.Runtime
         private double _lastRawProjectedClock = double.NaN;
         private double _lastStepClock = double.NaN;
         private readonly List<PendingHoldRelease> _pendingMandatoryHoldReleases = new List<PendingHoldRelease>(8);
+        private readonly List<VirtualKeyCode> _coachFrameDownKeys = new List<VirtualKeyCode>(8);
+        private readonly List<int> _coachFrameDownSlots = new List<int>(8);
         private readonly List<string> _runTimingHeader = new List<string>(24);
         private readonly Queue<string> _runTimingTail = new Queue<string>(256);
         private int _runTimingTotalEvents;
@@ -393,9 +395,14 @@ namespace AdofaiSimHand.Mod.Runtime
                 return false;
             }
 
-            // Trial plan succeeded without throwing -> now safe to persist to disk and rebuild runtime state!
+            // Trial plan succeeded without throwing -> persist atomically; abort and retain old rules if disk write fails!
+            if (!ModSettings.SaveChartOverrides(Main.ModDir, _currentContext.Timeline.ChartFingerprint, safeRules, out string saveErr))
+            {
+                statusMessage = "覆写写入磁盘失败（已保留原规则）: " + saveErr;
+                return false;
+            }
+
             _currentChartOverrides = safeRules;
-            ModSettings.SaveChartOverrides(Main.ModDir, _currentContext.Timeline.ChartFingerprint, _currentChartOverrides);
             InvalidateAndRebuildPlan(forceReplan: false);
 
             if (!trialPlan.CanAutoExecute)
@@ -599,8 +606,8 @@ namespace AdofaiSimHand.Mod.Runtime
 
             if (_isPlayingLevel && inPlayerControl && !paused && cond.hasSongStarted && _currentPlan != null)
             {
-                // Check if playback speed changed dynamically (e.g., practice speed changed without scene reload)
-                if (Math.Abs(speed - _currentPlan.PlaybackSpeed) > 0.01)
+                // Check if playback speed changed dynamically (including small 0.99f / 1.01f practice-speed steps!)
+                if (Math.Abs(speed - _currentPlan.PlaybackSpeed) > 1e-4)
                 {
                     InvalidateAndRebuildPlan(forceReplan: false);
                     mode = GetEffectiveMode();
@@ -663,7 +670,7 @@ namespace AdofaiSimHand.Mod.Runtime
 
             SafeInternalDriver.BeginFrame();
             double speed = LiveChartExtractor.GetCurrentPlaybackSpeed();
-            if (Math.Abs(speed - _currentPlan.PlaybackSpeed) > 0.01)
+            if (Math.Abs(speed - _currentPlan.PlaybackSpeed) > 1e-4)
             {
                 InvalidateAndRebuildPlan(forceReplan: false);
                 if (_currentPlan == null)
@@ -979,6 +986,9 @@ namespace AdofaiSimHand.Mod.Runtime
             if (_activeLayout == null) return;
             float minFlashSec = (float)(Main.Settings.MinVisualFlashMs / 1000.0);
 
+            _coachFrameDownKeys.Clear();
+            _coachFrameDownSlots.Clear();
+
             for (int slot = 0; slot < 16; slot++)
             {
                 var vk = _activeLayout.Slots[slot].PhysicalKey;
@@ -988,13 +998,22 @@ namespace AdofaiSimHand.Mod.Runtime
                 if (UnityEngine.Input.GetKeyDown(kc))
                 {
                     _hud?.NotifyKeyEdge(slot, true, minFlashSec, Main.Settings.EnableHudRain);
-                    var fb = _coachMatcher.RecordRealPlayerPress(vk, projectedClock);
-                    if (fb.Matched)
-                        _hud?.NotifyCoachPlayerFeedback(slot, fb.ExactKeyMatched);
+                    _coachFrameDownKeys.Add(vk);
+                    _coachFrameDownSlots.Add(slot);
                 }
                 if (UnityEngine.Input.GetKeyUp(kc))
                 {
                     _hud?.NotifyKeyEdge(slot, false, minFlashSec, Main.Settings.EnableHudRain);
+                }
+            }
+
+            if (_coachFrameDownKeys.Count > 0)
+            {
+                var feedbacks = _coachMatcher.RecordRealPlayerFramePresses(_coachFrameDownKeys, projectedClock);
+                for (int i = 0; i < feedbacks.Count && i < _coachFrameDownSlots.Count; i++)
+                {
+                    if (feedbacks[i].Matched)
+                        _hud?.NotifyCoachPlayerFeedback(_coachFrameDownSlots[i], feedbacks[i].ExactKeyMatched);
                 }
             }
         }

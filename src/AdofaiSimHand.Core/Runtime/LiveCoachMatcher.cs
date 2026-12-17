@@ -51,6 +51,8 @@ namespace AdofaiSimHand.Core.Runtime
         private bool[] _matchedHits;
         private int _scanCursor;
         private int _recommendedPassedCursor;
+        private double _lastPressTimeSec = double.NaN;
+        private readonly List<int> _tentativelySkippedAtLastTime = new List<int>();
 
         public double MatchWindowMs { get; set; } = 120.0;
         public int RealignLookaheadHits { get; set; } = 6;
@@ -78,6 +80,8 @@ namespace AdofaiSimHand.Core.Runtime
                 }
             }
             _recommendedPassedCursor = _scanCursor;
+            _lastPressTimeSec = double.NaN;
+            _tentativelySkippedAtLastTime.Clear();
             RealPlayerStats = new InputStreamStats();
             RecommendedCoachStats = new InputStreamStats();
             SimulatedDemoStats = new InputStreamStats();
@@ -90,6 +94,9 @@ namespace AdofaiSimHand.Core.Runtime
         public void ObserveTimelineClock(double currentTimeSec)
         {
             if (_plan == null) return;
+            if (!double.IsNaN(_lastPressTimeSec) && currentTimeSec > _lastPressTimeSec + 1e-9)
+                _tentativelySkippedAtLastTime.Clear();
+
             while (_recommendedPassedCursor < _plan.Hits.Count &&
                    _plan.Hits[_recommendedPassedCursor].PressTimeSec <= currentTimeSec + 1e-6)
             {
@@ -120,11 +127,192 @@ namespace AdofaiSimHand.Core.Runtime
             SimulatedDemoStats.ExactKeyMatchedCount++;
         }
 
+        /// <summary>
+        /// Matches all physical keys pressed during the same Unity frame as a single unordered batch,
+        /// preventing arbitrary 0..15 slot scan order from marking an earlier hit missed before its key is read.
+        /// Returns feedback aligned 1-to-1 with pressedKeys indices.
+        /// </summary>
+        public IReadOnlyList<CoachMatchFeedback> RecordRealPlayerFramePresses(
+            IReadOnlyList<VirtualKeyCode> pressedKeys,
+            double pressTimeSec)
+        {
+            if (pressedKeys == null || pressedKeys.Count == 0)
+                return Array.Empty<CoachMatchFeedback>();
+            if (pressedKeys.Count == 1)
+                return new[] { RecordRealPlayerPress(pressedKeys[0], pressTimeSec) };
+
+            if (double.IsNaN(_lastPressTimeSec) || Math.Abs(pressTimeSec - _lastPressTimeSec) > 1e-9)
+            {
+                _tentativelySkippedAtLastTime.Clear();
+                _lastPressTimeSec = pressTimeSec;
+            }
+
+            int nKeys = pressedKeys.Count;
+            var results = new CoachMatchFeedback[nKeys];
+            if (_plan == null || _plan.Hits.Count == 0)
+            {
+                for (int k = 0; k < nKeys; k++)
+                {
+                    RealPlayerStats.TotalEvents++;
+                    RealPlayerStats.ExtraUnmatchedCount++;
+                    results[k] = new CoachMatchFeedback { Matched = false, PlayerKey = pressedKeys[k] };
+                }
+                return results;
+            }
+
+            while (_scanCursor < _plan.Hits.Count && _matchedHits[_scanCursor])
+                _scanCursor++;
+
+            double windowSec = MatchWindowMs / 1000.0;
+            int lookahead = Math.Max(RealignLookaheadHits, nKeys + 4);
+            int limit = Math.Min(_plan.Hits.Count, _scanCursor + Math.Max(1, lookahead));
+
+            var assignedHitForKey = new int[nKeys];
+            for (int k = 0; k < nKeys; k++) assignedHitForKey[k] = -1;
+            var claimedHits = new HashSet<int>();
+
+            // Pass 1: Assign exact-key matches inside the window (preferring closest timestamp per pressed key, then earliest hit).
+            // Process pressed keys in ascending order of their best exact hit index so multi-key frames align chronologically.
+            var exactProposals = new List<(int KeyIdx, int HitIdx, double AbsErrMs)>(nKeys);
+            for (int k = 0; k < nKeys; k++)
+            {
+                var vk = pressedKeys[k];
+                int bestExact = -1;
+                double bestErrMs = double.PositiveInfinity;
+                for (int i = _scanCursor; i < limit; i++)
+                {
+                    if (_matchedHits[i]) continue;
+                    var h = _plan.Hits[i];
+                    if (h.PhysicalKey != vk) continue;
+                    double absErrSec = Math.Abs(pressTimeSec - h.PressTimeSec);
+                    if (absErrSec > windowSec) continue;
+                    double errMs = absErrSec * 1000.0;
+                    if (errMs < bestErrMs - 1e-6)
+                    {
+                        bestErrMs = errMs;
+                        bestExact = i;
+                    }
+                }
+                if (bestExact >= 0)
+                    exactProposals.Add((k, bestExact, bestErrMs));
+            }
+
+            exactProposals.Sort((a, b) =>
+            {
+                int cmp = a.AbsErrMs.CompareTo(b.AbsErrMs);
+                if (cmp != 0) return cmp;
+                return a.HitIdx.CompareTo(b.HitIdx);
+            });
+
+            foreach (var prop in exactProposals)
+            {
+                if (assignedHitForKey[prop.KeyIdx] >= 0) continue;
+                int target = prop.HitIdx;
+                if (!claimedHits.Add(target))
+                {
+                    // Find next unclaimed exact hit for duplicate key in same frame
+                    var vk = pressedKeys[prop.KeyIdx];
+                    int alt = -1;
+                    double altErr = double.PositiveInfinity;
+                    for (int i = _scanCursor; i < limit; i++)
+                    {
+                        if (_matchedHits[i] || claimedHits.Contains(i)) continue;
+                        var h = _plan.Hits[i];
+                        if (h.PhysicalKey != vk) continue;
+                        double errSec = Math.Abs(pressTimeSec - h.PressTimeSec);
+                        if (errSec <= windowSec && errSec * 1000.0 < altErr - 1e-6)
+                        {
+                            altErr = errSec * 1000.0;
+                            alt = i;
+                        }
+                    }
+                    if (alt < 0) continue;
+                    claimedHits.Add(alt);
+                    target = alt;
+                }
+                assignedHitForKey[prop.KeyIdx] = target;
+            }
+
+            // Pass 2: Match any remaining (wrong-key) presses in this frame against remaining unclaimed hits in window.
+            for (int k = 0; k < nKeys; k++)
+            {
+                if (assignedHitForKey[k] >= 0) continue;
+                var vk = pressedKeys[k];
+                HandSide? playerHand = _layout?.FindSlotByPhysicalKey(vk)?.Hand;
+
+                int bestIdx = -1;
+                double bestScore = double.PositiveInfinity;
+                for (int i = _scanCursor; i < limit; i++)
+                {
+                    if (_matchedHits[i] || claimedHits.Contains(i)) continue;
+                    var h = _plan.Hits[i];
+                    double absErrSec = Math.Abs(pressTimeSec - h.PressTimeSec);
+                    if (absErrSec > windowSec) continue;
+
+                    double handPenalty = (playerHand.HasValue && h.AssignedHand == playerHand.Value) ? 18.0 : 24.0;
+                    double score = absErrSec * 1000.0 + handPenalty + (i - _scanCursor) * 2.0;
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx >= 0)
+                {
+                    claimedHits.Add(bestIdx);
+                    assignedHitForKey[k] = bestIdx;
+                }
+            }
+
+            // Pass 3: Commit matched pairs in strict ascending planned hit index order so missed hits are only finalized
+            // for slots genuinely left unmatched by the entire frame!
+            var matchedOrder = new List<(int KeyIdx, int HitIdx)>(nKeys);
+            for (int k = 0; k < nKeys; k++)
+            {
+                if (assignedHitForKey[k] >= 0)
+                    matchedOrder.Add((k, assignedHitForKey[k]));
+            }
+            matchedOrder.Sort((a, b) => a.HitIdx.CompareTo(b.HitIdx));
+
+            foreach (var pair in matchedOrder)
+            {
+                var vk = pressedKeys[pair.KeyIdx];
+                HandSide? playerHand = _layout?.FindSlotByPhysicalKey(vk)?.Hand;
+                RealPlayerStats.TotalEvents++;
+
+                int skipped = 0;
+                int targetCg = _plan.Hits[pair.HitIdx].ChordGroupId;
+                for (int p = _scanCursor; p < pair.HitIdx; p++)
+                {
+                    if (!_matchedHits[p] && !claimedHits.Contains(p) && _plan.Hits[p].ChordGroupId != targetCg)
+                    {
+                        _matchedHits[p] = true;
+                        skipped++;
+                        RealPlayerStats.MissedRecommendedCount++;
+                        _tentativelySkippedAtLastTime.Add(p);
+                    }
+                }
+                results[pair.KeyIdx] = CommitMatch(pair.HitIdx, vk, playerHand, pressTimeSec, skipped);
+            }
+
+            for (int k = 0; k < nKeys; k++)
+            {
+                if (results[k] != null) continue;
+                var vk = pressedKeys[k];
+                HandSide? playerHand = _layout?.FindSlotByPhysicalKey(vk)?.Hand;
+                RealPlayerStats.TotalEvents++;
+                RealPlayerStats.ExtraUnmatchedCount++;
+                results[k] = new CoachMatchFeedback { Matched = false, PlayerKey = vk, PlayerHand = playerHand };
+            }
+
+            return results;
+        }
+
         /// <summary>Records a real physical player keypress and matches it 1-to-1 against the plan.</summary>
         public CoachMatchFeedback RecordRealPlayerPress(VirtualKeyCode pressedKey, double pressTimeSec)
         {
             RealPlayerStats.TotalEvents++;
-            if (_plan == null || _plan.Hits.Count == 0 || _scanCursor >= _plan.Hits.Count)
+            if (_plan == null || _plan.Hits.Count == 0)
             {
                 RealPlayerStats.ExtraUnmatchedCount++;
                 return new CoachMatchFeedback { Matched = false, PlayerKey = pressedKey };
@@ -133,6 +321,40 @@ namespace AdofaiSimHand.Core.Runtime
             var playerSlot = _layout?.FindSlotByPhysicalKey(pressedKey);
             HandSide? playerHand = playerSlot?.Hand;
             double windowSec = MatchWindowMs / 1000.0;
+
+            bool sameTimestampAsPrev = !double.IsNaN(_lastPressTimeSec) && Math.Abs(pressTimeSec - _lastPressTimeSec) <= 1e-9;
+            if (!sameTimestampAsPrev)
+            {
+                _tentativelySkippedAtLastTime.Clear();
+                _lastPressTimeSec = pressTimeSec;
+            }
+            else if (_tentativelySkippedAtLastTime.Count > 0)
+            {
+                // Same-frame / identical-timestamp recovery: if an earlier hit was just tentatively skipped by another key
+                // arriving first with the exact same timestamp (e.g. slot-order polling), recover it cleanly!
+                int recoverListPos = -1;
+                double bestRecoverErr = double.PositiveInfinity;
+                for (int r = 0; r < _tentativelySkippedAtLastTime.Count; r++)
+                {
+                    int idx = _tentativelySkippedAtLastTime[r];
+                    var h = _plan.Hits[idx];
+                    if (h.PhysicalKey != pressedKey) continue;
+                    double errSec = Math.Abs(pressTimeSec - h.PressTimeSec);
+                    if (errSec <= windowSec && errSec < bestRecoverErr - 1e-9)
+                    {
+                        bestRecoverErr = errSec;
+                        recoverListPos = r;
+                    }
+                }
+                if (recoverListPos >= 0)
+                {
+                    int recIdx = _tentativelySkippedAtLastTime[recoverListPos];
+                    _tentativelySkippedAtLastTime.RemoveAt(recoverListPos);
+                    if (RealPlayerStats.MissedRecommendedCount > 0)
+                        RealPlayerStats.MissedRecommendedCount--;
+                    return CommitMatch(recIdx, pressedKey, playerHand, pressTimeSec, skippedMissed: 0);
+                }
+            }
 
             // Advance past any already-matched entries
             while (_scanCursor < _plan.Hits.Count && _matchedHits[_scanCursor])
@@ -143,35 +365,22 @@ namespace AdofaiSimHand.Core.Runtime
                 return new CoachMatchFeedback { Matched = false, PlayerKey = pressedKey, PlayerHand = playerHand };
             }
 
-            // Check if the current cursor belongs to a concurrent chord group (ChordSize > 1).
-            // Within the same ChordGroupId, allow UNORDERED key-set matching ONLY when the pressed key
-            // is an EXACT remaining member of that chord; otherwise fall through to lookahead scoring so
-            // missing one chord member cannot swallow the next tile's exact on-time press!
+            // Unified lookahead alignment (handles unordered chords, repeated same-key hits across chords,
+            // short-gap partial/full chord misses, and cross-frame sequential pseudo order cleanly):
             int firstChordGroup = _plan.Hits[_scanCursor].ChordGroupId;
-            double firstGroupTime = _plan.Hits[_scanCursor].PressTimeSec;
             int handChordIdx = -1;
-            if (Math.Abs(pressTimeSec - firstGroupTime) <= windowSec && _plan.Hits[_scanCursor].ChordSize > 1)
+            if (_plan.Hits[_scanCursor].ChordSize > 1)
             {
-                int exactChordIdx = -1;
                 for (int i = _scanCursor; i < _plan.Hits.Count && _plan.Hits[i].ChordGroupId == firstChordGroup; i++)
                 {
-                    if (_matchedHits[i]) continue;
-                    var h = _plan.Hits[i];
-                    if (h.PhysicalKey == pressedKey && exactChordIdx < 0) exactChordIdx = i;
-                    if (playerHand.HasValue && h.AssignedHand == playerHand.Value && handChordIdx < 0) handChordIdx = i;
-                }
-
-                if (exactChordIdx >= 0)
-                {
-                    return CommitMatch(exactChordIdx, pressedKey, playerHand, pressTimeSec, skippedMissed: 0);
+                    if (!_matchedHits[i] && playerHand.HasValue && _plan.Hits[i].AssignedHand == playerHand.Value)
+                    {
+                        handChordIdx = i;
+                        break;
+                    }
                 }
             }
 
-            // Otherwise search strictly forward within lookahead for best alignment:
-            // - Count distinct skipped ChordGroupIds (so missing a 2-key chord isn't double-penalized vs a single tap);
-            // - Prefer exact-key hits aligned with pressTimeSec over stale wrong-key slots in an earlier group;
-            // - Penalize jumping ahead to a future hit whose target time is still ahead of pressTimeSec so reversed
-            //   sequential pseudos (e.g. 10-20ms apart) still preserve chronological order!
             int bestIdx = -1;
             double bestScore = double.PositiveInfinity;
             int limit = Math.Min(_plan.Hits.Count, _scanCursor + Math.Max(1, RealignLookaheadHits));
@@ -204,11 +413,14 @@ namespace AdofaiSimHand.Core.Runtime
                 else
                     keyPenalty = 24.0;
 
+                double skipWeight = (h.PhysicalKey == pressedKey && pressTimeSec >= h.PressTimeSec - 0.002)
+                    ? 8.0
+                    : 14.0;
                 double earlySkipPenalty = (skippedGroups > 0 && pressTimeSec < h.PressTimeSec - 0.002)
                     ? (h.PressTimeSec - pressTimeSec) * 1000.0
                     : 0.0;
 
-                double score = absErrSec * 1000.0 + keyPenalty + skippedGroups * 14.0 + earlySkipPenalty;
+                double score = absErrSec * 1000.0 + keyPenalty + skippedGroups * skipWeight + earlySkipPenalty;
 
                 if (score < bestScore)
                 {
@@ -223,7 +435,10 @@ namespace AdofaiSimHand.Core.Runtime
                 return new CoachMatchFeedback { Matched = false, PlayerKey = pressedKey, PlayerHand = playerHand };
             }
 
-            if (_plan.Hits[bestIdx].ChordGroupId == firstChordGroup && handChordIdx >= 0 && !_matchedHits[handChordIdx])
+            // If a wrong-key press matched the current multi-key chord, prefer an unmatched member on the same hand.
+            if (_plan.Hits[bestIdx].ChordGroupId == firstChordGroup &&
+                _plan.Hits[bestIdx].PhysicalKey != pressedKey &&
+                handChordIdx >= 0 && !_matchedHits[handChordIdx])
             {
                 bestIdx = handChordIdx;
             }
@@ -237,6 +452,7 @@ namespace AdofaiSimHand.Core.Runtime
                     _matchedHits[p] = true;
                     skipped++;
                     RealPlayerStats.MissedRecommendedCount++;
+                    _tentativelySkippedAtLastTime.Add(p);
                 }
             }
 
