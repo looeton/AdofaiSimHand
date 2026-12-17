@@ -1,0 +1,255 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using AdofaiSimHand.Core.Chart;
+using AdofaiSimHand.Core.Layout;
+
+namespace AdofaiSimHand.Core.Planner
+{
+    public enum SpeedPlanningMode
+    {
+        /// <summary>Always plan on 1.0x chart timeline so 0.5x/0.75x/1.0x teach the exact same fingering.</summary>
+        LockOriginal1x = 0,
+        /// <summary>Re-plan grouping and fingering at the current playback speed.</summary>
+        ReplanForCurrentSpeed = 1
+    }
+
+    public enum BpmReferenceMode
+    {
+        GapCbpm = 0,
+        TileTbpm = 1
+    }
+
+    public enum RepeatPatternHandPolicy
+    {
+        /// <summary>Preserve normal hand alternation across repeating pattern boundaries (e.g. LL -> RR -> LL).</summary>
+        AlternateHands = 0,
+        /// <summary>Reset to StartingHand on every repeating cycle's long gap (e.g. LL -> LL -> LL).</summary>
+        ResetToStartHand = 1
+    }
+
+    public sealed class TileOverrideRule
+    {
+        public int StartTileIndex { get; init; }
+        /// <summary>Optional inclusive end tile (-1 = until next override or chart end).</summary>
+        public int EndTileIndex { get; init; } = -1;
+        public HandSide? ForceHand { get; init; }
+        public VirtualKeyCode? ForcePhysicalKey { get; init; }
+        public RollingOrder? OverrideRollingOrder { get; init; }
+        public RollDirection? OverrideRollDirection { get; init; }
+        public int? MaxKeysPerHand { get; init; }
+        public int? ForceTabubSize { get; init; }
+        public bool ForceResetToStartHand { get; init; }
+
+        public bool AppliesToTile(int tileIndex)
+            => tileIndex >= StartTileIndex && (EndTileIndex < 0 || tileIndex <= EndTileIndex);
+
+        public string ToHashToken()
+            => $"{StartTileIndex}..{EndTileIndex}:H{(ForceHand.HasValue ? ((int)ForceHand.Value).ToString() : "-")}:K{(ForcePhysicalKey.HasValue ? ((int)ForcePhysicalKey.Value).ToString() : "-")}:O{(OverrideRollingOrder.HasValue ? ((int)OverrideRollingOrder.Value).ToString() : "-")}:D{(OverrideRollDirection.HasValue ? ((int)OverrideRollDirection.Value).ToString() : "-")}:M{(MaxKeysPerHand?.ToString() ?? "-")}:T{(ForceTabubSize?.ToString() ?? "-")}:R{(ForceResetToStartHand ? 1 : 0)}";
+    }
+
+    public sealed class ConfigValidationIssue
+    {
+        public bool IsError { get; init; }
+        public string Code { get; init; }
+        public string Message { get; init; }
+    }
+
+    public sealed class PlannerSettings
+    {
+        public const int RulesVersion = 3;
+
+        // Core hand & speed policy
+        public HandSide StartingHand { get; set; } = HandSide.Left;
+        public SpeedPlanningMode SpeedMode { get; set; } = SpeedPlanningMode.LockOriginal1x;
+        public double PlaybackSpeed { get; set; } = 1.0;
+
+        // Grouping & switching thresholds (explicit extra gates default to 0 = Off!)
+        public double MaxIndexBpm { get; set; } = 700.0;
+        public double FixedIdleResetMs { get; set; } = 0.0; // 0 = deterministic auto formula
+        public double NeverRollBpm { get; set; } = 0.0;
+        public double AlwaysRollBpm { get; set; } = 0.0;
+        public double NeverIndexBpm { get; set; } = 0.0;
+        public double AlwaysIndexBpm { get; set; } = 0.0;
+        public BpmReferenceMode BpmReference { get; set; } = BpmReferenceMode.GapCbpm;
+
+        // Pattern & burst splitting
+        public bool EnablePatternDetection { get; set; } = true;
+        public RepeatPatternHandPolicy RepeatPatternPolicy { get; set; } = RepeatPatternHandPolicy.AlternateHands;
+        public bool EnableBeatAccentSplitting { get; set; } = true;
+
+        // Single-hand expansion & rolling
+        public bool AdaptiveTierMode { get; set; } = true;
+        public RollingOrder RollingOrder { get; set; } = RollingOrder.ModernColumn;
+        public RollDirection RollDirection { get; set; } = RollDirection.Inwards;
+
+        // Release physics & biomechanical guardrails
+        public ReleaseMode ReleaseMode { get; set; } = ReleaseMode.HandSwitchTogether;
+        public double HoldTimeBpm { get; set; } = 1000.0; // 1000 BPM => 60 ms nominal hold
+        public double MinHoldMs { get; set; } = 15.0;
+        public double MaxHoldMs { get; set; } = 90.0;
+        public double MinKeyResetCooldownMs { get; set; } = 22.0;
+        public double MinActuatorSwitchMs { get; set; } = 18.0;
+        public bool AllowHoldShorteningForFeasibility { get; set; } = true;
+        public double ReverseReleaseStepMs { get; set; } = 4.0;
+        public double TogetherReleaseSpreadMs { get; set; } = 0.0;
+
+        // Optional human timing jitter (disabled by default for exact chart learning)
+        public bool EnableHumanJitter { get; set; } = false;
+        public double JitterSigmaMs { get; set; } = 4.0;
+        public int JitterSeed { get; set; } = 20261216;
+
+        // Per-chart manual tile overrides
+        public List<TileOverrideRule> TileOverrides { get; set; } = new List<TileOverrideRule>();
+
+        public double NominalHoldMs => HoldTimeBpm > 1e-3
+            ? Math.Max(MinHoldMs, Math.Min(MaxHoldMs, 60000.0 / HoldTimeBpm))
+            : Math.Max(MinHoldMs, 40.0);
+
+        public List<ConfigValidationIssue> ValidateConfig()
+        {
+            var issues = new List<ConfigValidationIssue>();
+            if (MaxIndexBpm <= 0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_MAX_INDEX",
+                    Message = "MaxIndexBpm 必须大于 0。"
+                });
+            }
+            if (MinHoldMs < 1.0 || MaxHoldMs < MinHoldMs)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_HOLD_BOUNDS",
+                    Message = $"按压时长范围无效（MinHoldMs={MinHoldMs}, MaxHoldMs={MaxHoldMs}）。"
+                });
+            }
+            if (NeverRollBpm > 0 && AlwaysRollBpm > 0 && AlwaysRollBpm <= NeverRollBpm)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "CONFLICT_ROLL_GATES",
+                    Message = $"规则冲突：AlwaysRollBpm ({AlwaysRollBpm}) <= NeverRollBpm ({NeverRollBpm})，两项强制规则区间重叠矛盾。"
+                });
+            }
+            if (NeverIndexBpm > 0 && AlwaysIndexBpm > 0 && AlwaysIndexBpm <= NeverIndexBpm)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "CONFLICT_INDEX_GATES",
+                    Message = $"规则冲突：AlwaysIndexBpm ({AlwaysIndexBpm}) <= NeverIndexBpm ({NeverIndexBpm})，两项换手规则区间重叠矛盾。"
+                });
+            }
+            if (NeverRollBpm > 0 && NeverRollBpm > MaxIndexBpm)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = false,
+                    Code = "WARN_NEVER_ROLL_OVERRIDES_MAX_INDEX",
+                    Message = $"提示：NeverRollBpm ({NeverRollBpm}) 高于 MaxIndexBpm ({MaxIndexBpm})，在 ({MaxIndexBpm}, {NeverRollBpm}] 区间将按高优先级禁止合组。"
+                });
+            }
+            if (PlaybackSpeed <= 0.05 || PlaybackSpeed > 5.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_SPEED",
+                    Message = $"PlaybackSpeed ({PlaybackSpeed}) 超出合理范围 (0.05..5.0)。"
+                });
+            }
+            return issues;
+        }
+
+        public string ComputeSettingsHash()
+        {
+            var inv = CultureInfo.InvariantCulture;
+            var sb = new StringBuilder();
+            sb.Append("v").Append(RulesVersion)
+              .Append("|SH:").Append((int)StartingHand)
+              .Append("|SM:").Append((int)SpeedMode)
+              .Append("|MI:").Append(MaxIndexBpm.ToString("F2", inv))
+              .Append("|IR:").Append(FixedIdleResetMs.ToString("F2", inv))
+              .Append("|NR:").Append(NeverRollBpm.ToString("F2", inv))
+              .Append("|AR:").Append(AlwaysRollBpm.ToString("F2", inv))
+              .Append("|NI:").Append(NeverIndexBpm.ToString("F2", inv))
+              .Append("|AI:").Append(AlwaysIndexBpm.ToString("F2", inv))
+              .Append("|BR:").Append((int)BpmReference)
+              .Append("|PD:").Append(EnablePatternDetection ? 1 : 0)
+              .Append("|RP:").Append((int)RepeatPatternPolicy)
+              .Append("|BA:").Append(EnableBeatAccentSplitting ? 1 : 0)
+              .Append("|AT:").Append(AdaptiveTierMode ? 1 : 0)
+              .Append("|RO:").Append((int)RollingOrder)
+              .Append("|RD:").Append((int)RollDirection)
+              .Append("|RM:").Append((int)ReleaseMode)
+              .Append("|HB:").Append(HoldTimeBpm.ToString("F2", inv))
+              .Append("|MnH:").Append(MinHoldMs.ToString("F2", inv))
+              .Append("|MxH:").Append(MaxHoldMs.ToString("F2", inv))
+              .Append("|CD:").Append(MinKeyResetCooldownMs.ToString("F2", inv))
+              .Append("|AS:").Append(MinActuatorSwitchMs.ToString("F2", inv))
+              .Append("|HS:").Append(AllowHoldShorteningForFeasibility ? 1 : 0)
+              .Append("|HJ:").Append(EnableHumanJitter ? $"{JitterSigmaMs.ToString("F2", inv)}@{JitterSeed}" : "0");
+
+            if (TileOverrides != null && TileOverrides.Count > 0)
+            {
+                sb.Append("|OV:");
+                foreach (var ov in TileOverrides)
+                    sb.Append(ov.ToHashToken()).Append(',');
+            }
+
+            using (var sha = SHA256.Create())
+            {
+                byte[] bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
+                return BitConverter.ToString(bytes).Replace("-", "").Substring(0, 16);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Full deterministic cache key for fingering plans. Deliberately excludes visual HUD settings
+    /// and includes PlaybackSpeed ONLY when SpeedPlanningMode == ReplanForCurrentSpeed.
+    /// </summary>
+    public sealed class PlanCacheKey : IEquatable<PlanCacheKey>
+    {
+        public string ChartFingerprint { get; }
+        public string KeyPoolHash { get; }
+        public string AnatomyLayoutHash { get; }
+        public string GameRulesToken { get; }
+        public string PlannerSettingsHash { get; }
+        public int QuantizedSpeedBps { get; } // 10000 = 1.0x; locked to 10000 under LockOriginal1x
+
+        public PlanCacheKey(
+            ChartTimeline chart,
+            EffectiveKeyBudget budget,
+            Key16Layout layout,
+            EffectiveGameRules gameRules,
+            PlannerSettings settings)
+        {
+            ChartFingerprint = chart?.ChartFingerprint ?? "NONE";
+            KeyPoolHash = budget?.PoolHash ?? "NONE";
+            AnatomyLayoutHash = layout?.ComputeAnatomyHash() ?? "NONE";
+            GameRulesToken = (gameRules ?? new EffectiveGameRules()).ComputeHashToken();
+            PlannerSettingsHash = (settings ?? new PlannerSettings()).ComputeSettingsHash();
+            QuantizedSpeedBps = settings != null && settings.SpeedMode == SpeedPlanningMode.ReplanForCurrentSpeed
+                ? (int)Math.Round(settings.PlaybackSpeed * 10000.0)
+                : 10000;
+        }
+
+        public string ToKeyString()
+            => $"{ChartFingerprint}|{KeyPoolHash}|{AnatomyLayoutHash}|{GameRulesToken}|{PlannerSettingsHash}|SPD{QuantizedSpeedBps}";
+
+        public bool Equals(PlanCacheKey other)
+            => other != null && string.Equals(ToKeyString(), other.ToKeyString(), StringComparison.Ordinal);
+
+        public override bool Equals(object obj) => Equals(obj as PlanCacheKey);
+        public override int GetHashCode() => ToKeyString().GetHashCode();
+        public override string ToString() => ToKeyString();
+    }
+}

@@ -1,0 +1,494 @@
+using System.Collections.Generic;
+using System.Linq;
+using AdofaiSimHand.Core.Chart;
+using AdofaiSimHand.Core.Layout;
+using AdofaiSimHand.Core.Planner;
+using Xunit;
+
+namespace AdofaiSimHand.Tests
+{
+    public class AnatomyAndConstraintTests
+    {
+        private static ChartTimeline MakeBurstMs(double[] timesMs, double[] beats = null)
+        {
+            var tiles = new List<TileEvent>(timesMs.Length);
+            for (int i = 0; i < timesMs.Length; i++)
+            {
+                tiles.Add(new TileEvent
+                {
+                    TileIndex = i + 1,
+                    HitTime1xSec = timesMs[i] / 1000.0,
+                    TileBpm = 300.0,
+                    BeatNumber = beats != null ? beats[i] : i * 0.25 + 0.13 // non-integer unless supplied
+                });
+            }
+            return new ChartTimeline
+            {
+                ChartName = "BurstTest",
+                BaseBpm = 300.0,
+                Tiles = tiles,
+                ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 300.0)
+            };
+        }
+
+        [Fact]
+        public void Left8Hits_0To56ms_Fixed60msHold_NoDoublePress_LockedLeft_ReportsInfeasibleAndBlocksAutoExec()
+        {
+            // Benchmark from v2 review: 0, 8, 16, 24, 32, 40, 48, 56 ms; 60ms hold; no double-press; locked to Left hand!
+            var chart = MakeBurstMs(new double[] { 0, 8, 16, 24, 32, 40, 48, 56 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault().Clone();
+            layout.AllowedActuatorPairs.Clear(); // forbid all double-press / slide pairs
+
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MaxIndexBpm = 700.0,
+                HoldTimeBpm = 1000.0, // 60 ms hold
+                MinHoldMs = 15.0,
+                AllowHoldShorteningForFeasibility = false, // strict 60 ms hold!
+                EnableBeatAccentSplitting = false,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 8, ForceHand = HandSide.Left }
+                }
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+
+            // Single hand has at most 6 distinct actuators (Pinky, Ring, Middle, Index, Thumb, Palm).
+            // At 48 ms (hit #7) and 56 ms (hit #8), all 6 actuators are still holding (60 ms > 56 ms).
+            Assert.True(plan.HasInfeasibleActions);
+            Assert.False(plan.CanAutoExecute);
+            Assert.Contains(plan.Hits, h => !h.IsExecutable);
+            Assert.NotEmpty(plan.Diagnostics);
+        }
+
+        [Fact]
+        public void Left8Hits_0To56ms_Fixed60msHold_UnlockedHands_OverflowsToRightHandCleanly()
+        {
+            var chart = MakeBurstMs(new double[] { 0, 8, 16, 24, 32, 40, 48, 56 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault().Clone();
+            layout.AllowedActuatorPairs.Clear();
+
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MaxIndexBpm = 700.0,
+                HoldTimeBpm = 1000.0, // 60 ms
+                AllowHoldShorteningForFeasibility = false,
+                EnableBeatAccentSplitting = false
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            Assert.True(plan.CanAutoExecute);
+            Assert.All(plan.Hits, h => Assert.True(h.IsExecutable));
+            // Must spill onto Right hand to stay within single-hand 6-actuator capacity!
+            Assert.Contains(plan.Hits, h => h.AssignedHand == HandSide.Right);
+        }
+
+        [Fact]
+        public void Left8Hits_0To56ms_AllowHoldShortening_ShortensEarlierOrdinaryHoldsFeasibly()
+        {
+            var chart = MakeBurstMs(new double[] { 0, 8, 16, 24, 32, 40, 48, 56 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault().Clone();
+            layout.AllowedActuatorPairs.Clear();
+
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MaxIndexBpm = 700.0,
+                HoldTimeBpm = 1000.0,
+                MinHoldMs = 15.0,
+                MinKeyResetCooldownMs = 20.0,
+                MinActuatorSwitchMs = 15.0,
+                AllowHoldShorteningForFeasibility = true,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 8, ForceHand = HandSide.Left }
+                }
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            Assert.True(plan.CanAutoExecute);
+            Assert.All(plan.Hits, h => Assert.Equal(HandSide.Left, h.AssignedHand));
+        }
+
+        [Fact]
+        public void Left8Hits_0To56ms_Fixed60msHold_WithExplicitAllowedDoublePressPairs_NamesExactPairsAndSucceeds()
+        {
+            var chart = MakeBurstMs(new double[] { 0, 8, 16, 24, 32, 40, 48, 56 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault().Clone();
+            layout.AllowedActuatorPairs.Clear();
+            // Explicitly authorize two directed double-press pairs on LeftPalm (Caps->LShift) and LeftThumb (C->Space)
+            layout.AllowedActuatorPairs.Add(new ActuatorPairRule { Actuator = ActuatorId.LeftPalm, FromSlot = 8, ToSlot = 9, Kind = ActuatorPairKind.SimultaneousDoublePress, MinTransitionMs = 0 });
+            layout.AllowedActuatorPairs.Add(new ActuatorPairRule { Actuator = ActuatorId.LeftThumb, FromSlot = 10, ToSlot = 11, Kind = ActuatorPairKind.SimultaneousDoublePress, MinTransitionMs = 0 });
+
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MaxIndexBpm = 700.0,
+                HoldTimeBpm = 1000.0, // strict 60ms
+                AllowHoldShorteningForFeasibility = false,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 8, ForceHand = HandSide.Left }
+                }
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            Assert.True(plan.CanAutoExecute);
+            Assert.All(plan.Hits, h => Assert.True(h.IsExecutable));
+            Assert.Contains(plan.Hits, h => h.SelectionReason.Contains("SimultaneousDoublePress(LeftPalm:") || h.SelectionReason.Contains("SimultaneousDoublePress(LeftThumb:"));
+        }
+
+        [Fact]
+        public void OrdinaryInterval_5To8NoteRolls_FollowModernColumnAndLegacyRowMirrored()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+
+            // Verify ModernColumn 8-note mirrored sequences (Inwards)
+            var leftMod = layout.GetRollSequence(HandSide.Left, 8, RollingOrder.ModernColumn, RollDirection.Inwards, adaptiveTier: true)
+                .Select(i => layout.GetSlot(i).PhysicalKey).ToArray();
+            var rightMod = layout.GetRollSequence(HandSide.Right, 8, RollingOrder.ModernColumn, RollDirection.Inwards, adaptiveTier: true)
+                .Select(i => layout.GetSlot(i).PhysicalKey).ToArray();
+
+            Assert.Equal(
+                new[] { VirtualKeyCode.Tab, VirtualKeyCode.CapsLock, VirtualKeyCode.Alpha1, VirtualKeyCode.LeftShift, VirtualKeyCode.Alpha2, VirtualKeyCode.C, VirtualKeyCode.E, VirtualKeyCode.Space },
+                leftMod);
+            Assert.Equal(
+                new[] { VirtualKeyCode.Backslash, VirtualKeyCode.H, VirtualKeyCode.Backspace, VirtualKeyCode.Return, VirtualKeyCode.Equals, VirtualKeyCode.Period, VirtualKeyCode.P, VirtualKeyCode.Comma },
+                rightMod);
+
+            // Verify LegacyRow 6-note Left sequence (top 4 then first 2 of bottom row)
+            var leftLeg6 = layout.GetRollSequence(HandSide.Left, 6, RollingOrder.LegacyRow, RollDirection.Inwards, adaptiveTier: true)
+                .Select(i => layout.GetSlot(i).PhysicalKey).ToArray();
+            Assert.Equal(
+                new[] { VirtualKeyCode.Tab, VirtualKeyCode.Alpha1, VirtualKeyCode.Alpha2, VirtualKeyCode.E, VirtualKeyCode.CapsLock, VirtualKeyCode.LeftShift },
+                leftLeg6);
+        }
+
+        [Fact]
+        public void QwertySameFinger_Q_0ms_A_10ms_NeverOverlapsLeftPinky()
+        {
+            var chart = MakeBurstMs(new double[] { 0, 10 });
+            var layout = Key16Presets.CreateQwertyUpperMid16K();
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MaxIndexBpm = 700.0,
+                MinHoldMs = 15.0,
+                AdaptiveTierMode = false, // even with non-adaptive ModernColumn (which starts Q -> A)
+                RollingOrder = RollingOrder.ModernColumn,
+                RollDirection = RollDirection.Inwards
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            Assert.True(plan.CanAutoExecute);
+            Assert.Equal(2, plan.Hits.Count);
+            // Hit 0 and Hit 1 MUST NOT both use LeftPinky at 0ms & 10ms!
+            Assert.NotEqual(plan.Hits[0].ResolvedActuator, plan.Hits[1].ResolvedActuator);
+        }
+
+        [Fact]
+        public void JipperConfigImporter_AppliesBackSequence16_ExactBottomDisplayOrder()
+        {
+            // JRP key16 raw storage order
+            var raw = new[]
+            {
+                VirtualKeyCode.Tab, VirtualKeyCode.Alpha1, VirtualKeyCode.Alpha2, VirtualKeyCode.E,
+                VirtualKeyCode.P, VirtualKeyCode.Equals, VirtualKeyCode.Backspace, VirtualKeyCode.Backslash,
+                VirtualKeyCode.Space, VirtualKeyCode.C, VirtualKeyCode.Comma, VirtualKeyCode.Period,
+                VirtualKeyCode.CapsLock, VirtualKeyCode.LeftShift, VirtualKeyCode.Return, VirtualKeyCode.H
+            };
+
+            var preview = JipperConfigImporter.BuildPreviewFromKey16Array(raw, "JRP_Test");
+            Assert.True(preview.Success);
+            var bottomRow = preview.PreviewLayout.Slots.Skip(8).Select(s => s.PhysicalKey).ToArray();
+            Assert.Equal(
+                new[] { VirtualKeyCode.CapsLock, VirtualKeyCode.LeftShift, VirtualKeyCode.C, VirtualKeyCode.Space,
+                        VirtualKeyCode.Comma, VirtualKeyCode.Period, VirtualKeyCode.Return, VirtualKeyCode.H },
+                bottomRow);
+        }
+
+        [Fact]
+        public void Hold_0To500ms_ThreeHoldBehaviors_AndDedupWhenNextTileCoincides()
+        {
+            var holdOnlyChart = new ChartTimeline
+            {
+                ChartName = "HoldOnly",
+                Tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, IsHold = true, HoldEndTime1xSec = 0.500, TileBpm = 120 }
+                },
+                ChartFingerprint = "H1"
+            };
+
+            // 1) Normal: 0ms Press + 500ms Release, NO end tap!
+            var norm = TileToActionExpander.Expand(holdOnlyChart, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.Normal });
+            Assert.Single(norm.Actions);
+            Assert.True(norm.Actions[0].IsMandatoryHold);
+            Assert.Equal(0.500, norm.Actions[0].MandatoryHoldEnd1xSec, 4);
+
+            // 2) CanHitEnd (ReleaseAtEnd vs TapAtEnd): endpoint handled ONCE in both!
+            var canRel = TileToActionExpander.Expand(holdOnlyChart, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.CanHitEnd, CanHitEndStrategy = AllowEndTapStrategy.ReleaseAtEnd });
+            Assert.Single(canRel.Actions);
+            Assert.True(canRel.Actions[0].IsMandatoryHold);
+
+            var canTap = TileToActionExpander.Expand(holdOnlyChart, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.CanHitEnd, CanHitEndStrategy = AllowEndTapStrategy.TapAtEnd });
+            Assert.Equal(2, canTap.Actions.Count);
+            Assert.False(canTap.Actions[0].IsMandatoryHold);
+            Assert.Equal(0.500, canTap.Actions[1].TargetTime1xSec, 4);
+
+            // 3) NoHoldNeeded: 0ms tap + 500ms end tap!
+            var noHold = TileToActionExpander.Expand(holdOnlyChart, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.NoHoldNeeded });
+            Assert.Equal(2, noHold.Actions.Count);
+            Assert.Equal(0.0, noHold.Actions[0].TargetTime1xSec, 4);
+            Assert.Equal(0.500, noHold.Actions[1].TargetTime1xSec, 4);
+
+            // 4) NoHoldNeeded when tile #2 already lands at 500ms -> deduplicated to ONE hit at 500ms!
+            var holdWithNext = new ChartTimeline
+            {
+                ChartName = "HoldDedup",
+                Tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, IsHold = true, HoldEndTime1xSec = 0.500, TileBpm = 120 },
+                    new TileEvent { TileIndex = 2, HitTime1xSec = 0.500, TileBpm = 120 }
+                },
+                ChartFingerprint = "H2"
+            };
+            var deduped = TileToActionExpander.Expand(holdWithNext, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.NoHoldNeeded });
+            Assert.Equal(2, deduped.Actions.Count);
+            Assert.Equal(1, deduped.Actions.Count(a => System.Math.Abs(a.TargetTime1xSec - 0.500) < 0.005));
+
+            // 5) Normal mode when tile #2 is a regular tile at hold end (500ms) -> releasing tile #1 hits tile #2 (NO duplicate KeyDown!)
+            var normConsumed = TileToActionExpander.Expand(holdWithNext, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.Normal });
+            Assert.Single(normConsumed.Actions);
+            Assert.True(normConsumed.Actions[0].IsMandatoryHold);
+            Assert.Equal(0.500, normConsumed.Actions[0].MandatoryHoldEnd1xSec, 4);
+
+            // 6) Normal mode when tile #2 IS ALSO a hold (chained hold) -> releasing tile #1 does NOT hit tile #2; tile #2 gets its own HoldStart!
+            var chainedHolds = new ChartTimeline
+            {
+                ChartName = "ChainedHolds",
+                Tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, IsHold = true, HoldEndTime1xSec = 0.500, TileBpm = 120 },
+                    new TileEvent { TileIndex = 2, HitTime1xSec = 0.500, IsHold = true, HoldEndTime1xSec = 1.000, TileBpm = 120 },
+                    new TileEvent { TileIndex = 3, HitTime1xSec = 1.000, TileBpm = 120 }
+                },
+                ChartFingerprint = "H3"
+            };
+            var normChained = TileToActionExpander.Expand(chainedHolds, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.Normal });
+            Assert.Equal(2, normChained.Actions.Count);
+            Assert.Equal(1, normChained.Actions[0].TileIndex);
+            Assert.Equal(2, normChained.Actions[1].TileIndex);
+            Assert.True(normChained.Actions[1].IsMandatoryHold);
+        }
+
+        [Fact]
+        public void HoldEnd_FollowedByHit10msLater_NeverTruncatesHold_AndAvoidsHoldKeyAndActuator()
+        {
+            var chart = new ChartTimeline
+            {
+                ChartName = "HoldPlus10ms",
+                Tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, IsHold = true, HoldEndTime1xSec = 0.500, TileBpm = 120 },
+                    new TileEvent { TileIndex = 2, HitTime1xSec = 0.510, TileBpm = 120 }
+                },
+                ChartFingerprint = "HP10"
+            };
+
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MinKeyResetCooldownMs = 22.0,
+                MinActuatorSwitchMs = 18.0,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 2, ForceHand = HandSide.Left }
+                }
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.Normal });
+            Assert.True(plan.CanAutoExecute);
+            Assert.Equal(0.500, plan.Hits[0].ReleaseTimeSec, 4); // NEVER truncated!
+            Assert.NotEqual(plan.Hits[0].PhysicalKey, plan.Hits[1].PhysicalKey);
+            Assert.NotEqual(plan.Hits[0].ResolvedActuator, plan.Hits[1].ResolvedActuator);
+
+            // If override specifically forces the HELD key E at 250ms or 510ms -> MUST report OVERRIDE_KEY_CONFLICT!
+            settings.TileOverrides = new List<TileOverrideRule>
+            {
+                new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 1, ForcePhysicalKey = VirtualKeyCode.E },
+                new TileOverrideRule { StartTileIndex = 2, EndTileIndex = 2, ForcePhysicalKey = VirtualKeyCode.E }
+            };
+            var conflictPlan = new Human16KPlanner().Plan(chart, layout, settings, new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.Normal });
+            Assert.False(conflictPlan.CanAutoExecute);
+            Assert.False(conflictPlan.Hits[1].IsExecutable);
+            Assert.Contains(conflictPlan.Diagnostics, d => d.Code == "OVERRIDE_KEY_CONFLICT" && d.TileIndex == 2);
+        }
+
+        [Fact]
+        public void MultitapTile_RespectsPersistenceMultiTapBehavior_NormalVsHitOnce()
+        {
+            var chart = new ChartTimeline
+            {
+                ChartName = "MultiTapTest",
+                Tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TapsNeeded = 2, TileBpm = 150 },
+                    new TileEvent { TileIndex = 2, HitTime1xSec = 0.4, TapsNeeded = 1, TileBpm = 150 }
+                },
+                ChartFingerprint = "MT1"
+            };
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var planner = new Human16KPlanner();
+
+            var planNormal = planner.Plan(chart, layout, new PlannerSettings(), new EffectiveGameRules { MultiTapBehavior = MultiTapBehaviorMode.Normal });
+            Assert.Equal(3, planNormal.Hits.Count);
+            Assert.Equal(planNormal.Hits[0].ChordGroupId, planNormal.Hits[1].ChordGroupId);
+            Assert.NotEqual(planNormal.Hits[0].PhysicalKey, planNormal.Hits[1].PhysicalKey);
+            Assert.NotEqual(planNormal.Hits[0].ResolvedActuator, planNormal.Hits[1].ResolvedActuator);
+
+            var planHitOnce = planner.Plan(chart, layout, new PlannerSettings(), new EffectiveGameRules { MultiTapBehavior = MultiTapBehaviorMode.HitOnce });
+            Assert.Equal(2, planHitOnce.Hits.Count);
+        }
+
+        [Fact]
+        public void NineNoteBurst_With3x3BeatAccents_Prefers3_3_3_WhileUnaccentedPrefersBalancedSplit()
+        {
+            double[] times = { 0, 40, 80, 120, 160, 200, 240, 280, 320 };
+            double[] accentedBeats = { 0.0, 0.333, 0.667, 1.0, 1.333, 1.667, 2.0, 2.333, 2.667 };
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var planner = new Human16KPlanner();
+            var settings = new PlannerSettings { StartingHand = HandSide.Left, MaxIndexBpm = 700.0, EnableBeatAccentSplitting = true };
+
+            var planAccented = planner.Plan(MakeBurstMs(times, accentedBeats), layout, settings);
+            var tabubSizesAccented = planAccented.Hits.GroupBy(h => h.TabubId).Select(g => g.Count()).ToArray();
+            Assert.Equal(new[] { 3, 3, 3 }, tabubSizesAccented);
+
+            var planFlat = planner.Plan(MakeBurstMs(times, null), layout, settings);
+            var tabubSizesFlat = planFlat.Hits.GroupBy(h => h.TabubId).Select(g => g.Count()).ToArray();
+            Assert.DoesNotContain(1, tabubSizesFlat); // no awkward 8+1 tail
+            Assert.Equal(9, tabubSizesFlat.Sum());
+        }
+
+        [Fact]
+        public void Asymmetric4KeyBudget_3LeftPlus1Right_IsAllowedWithoutForcing2Plus2()
+        {
+            // Fast 3-note Left burst + 1 Right hit using asymmetric allowed keys {1, 2, E} + {P}
+            var chart = MakeBurstMs(new double[] { 0, 40, 80, 220 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var budgetCfg = new KeyBudgetConfig
+            {
+                ExternalModAllowedKeys = new HashSet<VirtualKeyCode>
+                {
+                    VirtualKeyCode.Alpha1, VirtualKeyCode.Alpha2, VirtualKeyCode.E, VirtualKeyCode.P
+                },
+                PracticeMaxTotalKeys = 4
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, new PlannerSettings { StartingHand = HandSide.Left, MaxIndexBpm = 700.0 }, null, budgetCfg);
+            Assert.True(plan.CanAutoExecute);
+            Assert.True(plan.DistinctKeysUsedCount <= 4);
+            // Left uses 3 distinct keys (1, 2, E) and Right uses 1 key (P) => 3+1!
+            Assert.Equal(3, plan.Hits.Where(h => h.AssignedHand == HandSide.Left).Select(h => h.PhysicalKey).Distinct().Count());
+            Assert.Equal(VirtualKeyCode.P, plan.Hits[3].PhysicalKey);
+        }
+
+        [Fact]
+        public void SendInputSafeMapping_EliminatesLockAndModifierKeysWithoutDuplicates()
+        {
+            var jipper = Key16Presets.CreateJipper16KJrpDefault();
+            var (safe, remapped) = Key16Presets.CreateSendInputSafeMapping(jipper);
+
+            Assert.NotEmpty(remapped);
+            Assert.False(safe.HasDuplicatePhysicalKeys(out _));
+            Assert.Empty(safe.GetUnsafeSendInputSlots());
+            Assert.All(safe.Slots, s => Assert.True(VirtualKeyCodeInfo.TryGetScanCode(s.PhysicalKey, out _)));
+        }
+
+        [Fact]
+        public void MandatoryHoldActuator_NotMaskedByShorterDoublePress_AndForbidsRollSlide()
+        {
+            // Tile #1: Mandatory Hold on C (slot 10, LeftThumb) from 0..2000ms.
+            // Tile #2: 10ms tap on Space (slot 11, LeftThumb via SimultaneousDoublePress) ending at 70ms.
+            // Tile #3: at 300ms, forced to Space (slot 11, LeftThumb only): MUST NOT think LeftThumb is free
+            // just because Tile #2 released at 70ms, unless SimultaneousDoublePress applies; and RollSlide MUST NEVER apply!
+            var chart = new ChartTimeline
+            {
+                ChartName = "HoldMaskTest",
+                BaseBpm = 120,
+                Tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.000, IsHold = true, HoldEndTime1xSec = 2.000, TileBpm = 120 },
+                    new TileEvent { TileIndex = 2, HitTime1xSec = 0.010, TileBpm = 120 },
+                    new TileEvent { TileIndex = 3, HitTime1xSec = 0.300, TileBpm = 120 }
+                },
+                ChartFingerprint = "HMT1"
+            };
+
+            // 1) With ONLY RollSlide on LeftThumb (C->Space): Tile #2 forced to Space MUST FAIL because C is a mandatory hold!
+            var rollOnlyLayout = Key16Presets.CreateJipper16KJrpDefault().Clone();
+            var settingsRoll = new PlannerSettings
+            {
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 1, ForcePhysicalKey = VirtualKeyCode.C },
+                    new TileOverrideRule { StartTileIndex = 2, EndTileIndex = 2, ForcePhysicalKey = VirtualKeyCode.Space }
+                }
+            };
+            var planRoll = new Human16KPlanner().Plan(chart, rollOnlyLayout, settingsRoll);
+            Assert.False(planRoll.Hits[1].IsExecutable);
+            Assert.Contains(planRoll.Diagnostics, d => d.TileIndex == 2);
+
+            // 2) If Tile #1 holds Space (LeftThumb, 0..2000ms) and Tile #2 double-presses C (LeftThumb, 10..70ms),
+            // then Tile #3 forced to Space at 300ms MUST still see Tile #1 holding Space & LeftThumb -> infeasible!
+            var dpLayout = Key16Presets.CreateJipper16KJrpDefault().Clone();
+            dpLayout.AllowedActuatorPairs.Clear();
+            dpLayout.AllowedActuatorPairs.Add(new ActuatorPairRule
+            {
+                Actuator = ActuatorId.LeftThumb,
+                FromSlot = 11,
+                ToSlot = 10,
+                Kind = ActuatorPairKind.SimultaneousDoublePress,
+                MinTransitionMs = 0.0
+            });
+            var settingsDp = new PlannerSettings
+            {
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 1, ForcePhysicalKey = VirtualKeyCode.Space },
+                    new TileOverrideRule { StartTileIndex = 2, EndTileIndex = 2, ForcePhysicalKey = VirtualKeyCode.C },
+                    new TileOverrideRule { StartTileIndex = 3, EndTileIndex = 3, ForcePhysicalKey = VirtualKeyCode.Space }
+                }
+            };
+            var planDp = new Human16KPlanner().Plan(chart, dpLayout, settingsDp);
+            Assert.True(planDp.Hits[0].IsExecutable);
+            Assert.True(planDp.Hits[1].IsExecutable);
+            Assert.False(planDp.Hits[2].IsExecutable);
+        }
+
+        [Fact]
+        public void Jipper16K_RealWorld_3_7msPseudoRoll_And14KeySendInputBudget_StaysExecutable()
+        {
+            // Simulate rapid 3.7ms pseudo 8-note burst under SendInput safe layout where Q/W are excluded by JRP KeyLimiter (14 allowed keys)
+            var chart = MakeBurstMs(new double[] { 0, 3.7, 7.4, 11.1, 14.8, 18.5, 22.2, 25.9 });
+            var baseLayout = Key16Presets.CreateJipper16KJrpDefault();
+            var (safeLayout, _) = Key16Presets.CreateSendInputSafeMapping(baseLayout);
+
+            var jrpAllowed = new HashSet<VirtualKeyCode>(baseLayout.Slots.Select(s => s.PhysicalKey)); // does NOT contain Q/W!
+            var budget = new KeyBudgetConfig { GameAllowedKeys = jrpAllowed, PracticeMaxTotalKeys = 16, IsAsyncInputMode = true };
+
+            var plan = new Human16KPlanner().Plan(chart, safeLayout, new PlannerSettings { MaxIndexBpm = 700.0 }, null, budget);
+            Assert.True(plan.CanAutoExecute);
+            Assert.All(plan.Hits, h =>
+            {
+                Assert.True(h.IsExecutable);
+                Assert.NotEqual(VirtualKeyCode.Q, h.PhysicalKey);
+                Assert.NotEqual(VirtualKeyCode.W, h.PhysicalKey);
+            });
+        }
+    }
+}

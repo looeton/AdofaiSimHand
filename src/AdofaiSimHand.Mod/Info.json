@@ -1,0 +1,12 @@
+{
+  "Id": "AdofaiSimHand",
+  "DisplayName": "AdofaiSimHand (16K Learning Coach & SimHand)",
+  "Author": "AdofaiSimHand",
+  "Version": "0.1.0",
+  "ManagerVersion": "0.27.0",
+  "Requirements": [],
+  "AssemblyName": "AdofaiSimHand.Mod.dll",
+  "EntryMethod": "AdofaiSimHand.Mod.Main.Load",
+  "HomePage": "",
+  "Repository": ""
+}

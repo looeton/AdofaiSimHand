@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- Copy this file to Directory.Build.user.props and set your local ADOFAI install directory -->
+    <AdofaiGameDir>C:\Program Files (x86)\Steam\steamapps\common\A Dance of Fire and Ice</AdofaiGameDir>
+  </PropertyGroup>
+</Project>

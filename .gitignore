@@ -1,0 +1,14 @@
+bin/
+obj/
+.vs/
+.idea/
+Directory.Build.user.props
+*.user
+*.suo
+*.log
+Exports/
+dist/
+docs/api_audit*.md
+tools/Inspect-*.ps1
+AdofaiSimHand-方案评审.md
+AdofaiSimHand-v2-复审.md

@@ -1,0 +1,155 @@
+using System.Collections.Generic;
+using System.Linq;
+using AdofaiSimHand.Core.Chart;
+using AdofaiSimHand.Core.Layout;
+using AdofaiSimHand.Core.Planner;
+using Xunit;
+
+namespace AdofaiSimHand.Tests
+{
+    public class RulePrecedenceAndPatternTests
+    {
+        private static ChartTimeline MakeChartFromMs(params double[] timesMs)
+        {
+            var tiles = new List<TileEvent>(timesMs.Length);
+            for (int i = 0; i < timesMs.Length; i++)
+            {
+                tiles.Add(new TileEvent
+                {
+                    TileIndex = i + 1,
+                    HitTime1xSec = timesMs[i] / 1000.0,
+                    TileBpm = 200.0,
+                    BeatNumber = i * 0.5
+                });
+            }
+            return new ChartTimeline
+            {
+                ChartName = "Synthetic",
+                BaseBpm = 200.0,
+                Tiles = tiles,
+                ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 200.0)
+            };
+        }
+
+        [Fact]
+        public void RepeatingPseudos_0_20_170_190_340_360ms_DefaultAlternatesHands_LL_RR_LL()
+        {
+            // Benchmark from review: 3 pseudo pairs with 20ms internal gap and 150ms inter-pair gap.
+            // Pattern protection MUST run before IdleReset so default outputs LL -> RR -> LL!
+            var chart = MakeChartFromMs(0, 20, 170, 190, 340, 360);
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MaxIndexBpm = 700.0,
+                FixedIdleResetMs = 0.0, // auto
+                EnablePatternDetection = true,
+                RepeatPatternPolicy = RepeatPatternHandPolicy.AlternateHands
+            };
+
+            var planner = new Human16KPlanner();
+            var plan = planner.Plan(chart, layout, settings);
+
+            Assert.True(plan.CanAutoExecute);
+            Assert.Equal(6, plan.Hits.Count);
+            var hands = plan.Hits.Select(h => h.AssignedHand).ToArray();
+            Assert.Equal(
+                new[] { HandSide.Left, HandSide.Left, HandSide.Right, HandSide.Right, HandSide.Left, HandSide.Left },
+                hands);
+
+            // Also verify mirrored Inwards 2-note comfort keys: Left = 2->E, Right = '='->P!
+            Assert.Equal(VirtualKeyCode.Alpha2, plan.Hits[0].PhysicalKey);
+            Assert.Equal(VirtualKeyCode.E, plan.Hits[1].PhysicalKey);
+            Assert.Equal(VirtualKeyCode.Equals, plan.Hits[2].PhysicalKey);
+            Assert.Equal(VirtualKeyCode.P, plan.Hits[3].PhysicalKey);
+        }
+
+        [Fact]
+        public void RepeatingPseudos_ResetToStartHandPolicy_Outputs_LL_LL_LL()
+        {
+            var chart = MakeChartFromMs(0, 20, 170, 190, 340, 360);
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MaxIndexBpm = 700.0,
+                EnablePatternDetection = true,
+                RepeatPatternPolicy = RepeatPatternHandPolicy.ResetToStartHand
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            Assert.All(plan.Hits, h => Assert.Equal(HandSide.Left, h.AssignedHand));
+        }
+
+        [Fact]
+        public void TruePauseAfterRepeatingPseudos_ResetsToStartingHand()
+        {
+            // 2 pairs (LL -> RR), then true 450ms pause at 640ms -> must reset back to StartingHand (Left)!
+            // Wait: with 3 pairs (0,20, 170,190, 340,360 -> LL, RR, LL), let's make 4 pairs (LL, RR, LL, RR) then true pause -> Left!
+            var chart = MakeChartFromMs(0, 20, 170, 190, 340, 360, 510, 530, 1000);
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Left,
+                MaxIndexBpm = 700.0,
+                EnablePatternDetection = true,
+                RepeatPatternPolicy = RepeatPatternHandPolicy.AlternateHands
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings);
+            // Pair 4 ended on Right (510, 530); wait next normal alternation would also be Left, so test Right start instead!
+            settings.StartingHand = HandSide.Right;
+            var planR = new Human16KPlanner().Plan(chart, layout, settings);
+            // Pairs: RR, LL, RR, LL (ended on Left at 530), then 470ms true pause at 1000ms -> resets to Right!
+            Assert.Equal(HandSide.Left, planR.Hits[7].AssignedHand);
+            Assert.Equal(HandSide.Right, planR.Hits[8].AssignedHand);
+            Assert.Contains("IdleReset", planR.Hits[8].SelectionReason);
+        }
+
+        [Fact]
+        public void Gap75ms_Cbpm800_DefaultSingleThresholdMerges_ExplicitNeverRoll1000Splits()
+        {
+            var chart = MakeChartFromMs(0, 75);
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var planner = new Human16KPlanner();
+
+            // Default: MaxIndexBpm=700, NeverRollBpm=0 (off) -> 800 CBPM > 700 => merges on Left!
+            var defaultSettings = new PlannerSettings { StartingHand = HandSide.Left, MaxIndexBpm = 700.0 };
+            var planMerged = planner.Plan(chart, layout, defaultSettings);
+            Assert.Equal(new[] { HandSide.Left, HandSide.Left }, planMerged.Hits.Select(h => h.AssignedHand).ToArray());
+
+            // Explicit NeverRollBpm=1000 outranks MaxIndexBpm=700 -> 800 <= 1000 => splits to Left -> Right!
+            var gatedSettings = new PlannerSettings { StartingHand = HandSide.Left, MaxIndexBpm = 700.0, NeverRollBpm = 1000.0 };
+            var planSplit = planner.Plan(chart, layout, gatedSettings);
+            Assert.Equal(new[] { HandSide.Left, HandSide.Right }, planSplit.Hits.Select(h => h.AssignedHand).ToArray());
+            Assert.Contains(planSplit.ConfigIssues, i => i.Code == "WARN_NEVER_ROLL_OVERRIDES_MAX_INDEX");
+        }
+
+        [Fact]
+        public void ContradictoryRollGates_FlaggedByValidateConfig()
+        {
+            var settings = new PlannerSettings
+            {
+                NeverRollBpm = 1000.0,
+                AlwaysRollBpm = 800.0
+            };
+            var issues = settings.ValidateConfig();
+            Assert.Contains(issues, i => i.IsError && i.Code == "CONFLICT_ROLL_GATES");
+        }
+
+        [Fact]
+        public void SteadySlowBeats_500msAnd1263ms_AlternateHandsInsteadOfSingleTapping()
+        {
+            // Real-world regression: CBPM 47.5 (1263ms per tile) & BPM 120 (500ms per tile) must alternate R->L->R->L,
+            // never resetting to StartingHand on every steady beat (P P P P)!
+            var slowChart = MakeChartFromMs(0, 1263, 2526, 3789, 5052, 6315);
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings { StartingHand = HandSide.Right, MaxIndexBpm = 700.0 };
+
+            var plan = new Human16KPlanner().Plan(slowChart, layout, settings);
+            Assert.Equal(
+                new[] { HandSide.Right, HandSide.Left, HandSide.Right, HandSide.Left, HandSide.Right, HandSide.Left },
+                plan.Hits.Select(h => h.AssignedHand).ToArray());
+        }
+    }
+}

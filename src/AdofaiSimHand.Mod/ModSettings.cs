@@ -1,0 +1,242 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using AdofaiSimHand.Core.Chart;
+using AdofaiSimHand.Core.Layout;
+using AdofaiSimHand.Core.Planner;
+using Newtonsoft.Json;
+using UnityEngine;
+
+namespace AdofaiSimHand.Mod
+{
+    public enum SimHandRunMode
+    {
+        Off = 0,
+        /// <summary>Default safe mode: zero simulated inputs; live 16K cues + real player comparison.</summary>
+        CoachOverlayOnly = 1,
+        /// <summary>M3 gated: in-process safe injection (Alt-Tab safe).</summary>
+        SafeInternal = 2,
+        /// <summary>M3 gated: restricted Win32 SendInput with upfront safe key remapping.</summary>
+        HardwareSendInput = 3
+    }
+
+    [Serializable]
+    public sealed class ModSettings
+    {
+        // Runtime mode — defaults to CoachOverlayOnly
+        public SimHandRunMode RunMode = SimHandRunMode.CoachOverlayOnly;
+
+        // Hotkeys (deliberately avoiding F1-F8 used by JipperResourcePack foot keys!)
+        public KeyCode HotkeyCycleMode = KeyCode.F9;
+        public bool HotkeyCycleRequiresCtrlShift = true;
+        public KeyCode HotkeyToggleHud = KeyCode.F10;
+        public bool HotkeyToggleHudRequiresCtrlShift = true;
+        public KeyCode HotkeyEmergencyStop = KeyCode.F11;
+        public KeyCode HotkeyExportPlan = KeyCode.F12;
+        public bool HotkeyExportRequiresCtrlShift = true;
+
+        // Layout & custom overrides
+        public string PresetId = "Jipper16K_JrpDefault";
+        public VirtualKeyCode[] CustomSlotKeys = null; // 16 entries when customized
+        public ActuatorId[] CustomSlotActuators = null;
+        public int PracticeMaxTotalKeys = 16;
+
+        // Core planner rules
+        public HandSide StartingHand = HandSide.Left;
+        public SpeedPlanningMode SpeedMode = SpeedPlanningMode.LockOriginal1x;
+        public AllowEndTapStrategy CanHitEndStrategy = AllowEndTapStrategy.ReleaseAtEnd;
+        public double MaxIndexBpm = 700.0;
+        public double FixedIdleResetMs = 0.0;
+        public double NeverRollBpm = 0.0;
+        public double AlwaysRollBpm = 0.0;
+        public double NeverIndexBpm = 0.0;
+        public double AlwaysIndexBpm = 0.0;
+        public BpmReferenceMode BpmReference = BpmReferenceMode.GapCbpm;
+        public bool EnablePatternDetection = true;
+        public RepeatPatternHandPolicy RepeatPatternPolicy = RepeatPatternHandPolicy.AlternateHands;
+        public bool EnableBeatAccentSplitting = true;
+        public bool AdaptiveTierMode = true;
+        public RollingOrder RollingOrder = RollingOrder.ModernColumn;
+        public RollDirection RollDirection = RollDirection.Inwards;
+        public ReleaseMode ReleaseMode = ReleaseMode.HandSwitchTogether;
+        public double HoldTimeBpm = 1000.0;
+        public double MinHoldMs = 15.0;
+        public double MaxHoldMs = 90.0;
+        public double MinKeyResetCooldownMs = 22.0;
+        public double MinActuatorSwitchMs = 18.0;
+        public bool AllowHoldShorteningForFeasibility = true;
+        public bool EnableHumanJitter = false;
+        public double JitterSigmaMs = 4.0;
+        public double MaxLateDispatchMs = 45.0;
+
+        // HUD & visual teaching settings (excluded from PlanCacheKey!)
+        public bool ShowTeachingHud = true;
+        public float HudScale = 1.0f;
+        public float HudOpacity = 0.92f;
+        public float HudPosX = 0.5f; // normalized 0..1
+        public float HudPosY = 0.21f; // normalized 0..1 (from bottom, sits cleanly above hit-error meter)
+        public double LookaheadMs = 450.0;
+        public double MinVisualFlashMs = 35.0;
+        public bool EnableHudRain = true;
+
+        // External KeyViewer adapters
+        public bool EnableJipperResourcePackBridge = true;
+        public bool EnableStandaloneKeyViewerBridge = true;
+
+        public Key16Layout BuildActiveLayout()
+        {
+            var layout = Key16Presets.CreateById(PresetId);
+            if (CustomSlotKeys != null && CustomSlotKeys.Length == 16)
+            {
+                layout = layout.Clone(PresetId + "_Custom", layout.DisplayName + " (自定义)");
+                for (int i = 0; i < 16; i++)
+                {
+                    if (CustomSlotKeys[i] != VirtualKeyCode.None)
+                    {
+                        layout.Slots[i].PhysicalKey = CustomSlotKeys[i];
+                        layout.Slots[i].DisplayLabel = VirtualKeyCodeInfo.ToShortLabel(CustomSlotKeys[i]);
+                    }
+                }
+            }
+            return layout;
+        }
+
+        public PlannerSettings BuildPlannerSettings(double currentPlaybackSpeed, List<TileOverrideRule> chartOverrides)
+        {
+            return new PlannerSettings
+            {
+                StartingHand = StartingHand,
+                SpeedMode = SpeedMode,
+                PlaybackSpeed = currentPlaybackSpeed > 0.05 ? currentPlaybackSpeed : 1.0,
+                MaxIndexBpm = MaxIndexBpm,
+                FixedIdleResetMs = FixedIdleResetMs,
+                NeverRollBpm = NeverRollBpm,
+                AlwaysRollBpm = AlwaysRollBpm,
+                NeverIndexBpm = NeverIndexBpm,
+                AlwaysIndexBpm = AlwaysIndexBpm,
+                BpmReference = BpmReference,
+                EnablePatternDetection = EnablePatternDetection,
+                RepeatPatternPolicy = RepeatPatternPolicy,
+                EnableBeatAccentSplitting = EnableBeatAccentSplitting,
+                AdaptiveTierMode = AdaptiveTierMode,
+                RollingOrder = RollingOrder,
+                RollDirection = RollDirection,
+                ReleaseMode = ReleaseMode,
+                HoldTimeBpm = HoldTimeBpm,
+                MinHoldMs = MinHoldMs,
+                MaxHoldMs = MaxHoldMs,
+                MinKeyResetCooldownMs = MinKeyResetCooldownMs,
+                MinActuatorSwitchMs = MinActuatorSwitchMs,
+                AllowHoldShorteningForFeasibility = AllowHoldShorteningForFeasibility,
+                EnableHumanJitter = EnableHumanJitter,
+                JitterSigmaMs = JitterSigmaMs,
+                TileOverrides = chartOverrides ?? new List<TileOverrideRule>()
+            };
+        }
+
+        public HashSet<VirtualKeyCode> GetReservedHotkeyVirtualCodes()
+        {
+            var set = new HashSet<VirtualKeyCode>();
+            AddIfValid(set, Game.KeyCodeBridge.ToVirtualKeyCode(HotkeyCycleMode));
+            AddIfValid(set, Game.KeyCodeBridge.ToVirtualKeyCode(HotkeyToggleHud));
+            AddIfValid(set, Game.KeyCodeBridge.ToVirtualKeyCode(HotkeyEmergencyStop));
+            AddIfValid(set, Game.KeyCodeBridge.ToVirtualKeyCode(HotkeyExportPlan));
+            return set;
+        }
+
+        private static void AddIfValid(HashSet<VirtualKeyCode> set, VirtualKeyCode vk)
+        {
+            if (vk != VirtualKeyCode.None) set.Add(vk);
+        }
+
+        public List<string> DetectHotkeyConflicts(Key16Layout layout)
+        {
+            var warnings = new List<string>();
+            var hotkeys = new[]
+            {
+                ("切模式", HotkeyCycleMode, HotkeyCycleRequiresCtrlShift),
+                ("开关HUD", HotkeyToggleHud, HotkeyToggleHudRequiresCtrlShift),
+                ("急停松键", HotkeyEmergencyStop, false),
+                ("导出指法表", HotkeyExportPlan, HotkeyExportRequiresCtrlShift)
+            };
+
+            foreach (var (name, kc, mod) in hotkeys)
+            {
+                var vk = Game.KeyCodeBridge.ToVirtualKeyCode(kc);
+                if (!mod && VirtualKeyCodeInfo.IsDefaultFootKey(vk))
+                    warnings.Add($"快捷键「{name}」({kc}) 与 JipperResourcePack 默认脚键区 (F1-F8) 冲突！");
+                if (!mod && layout != null && layout.FindSlotByPhysicalKey(vk) != null)
+                    warnings.Add($"快捷键「{name}」({kc}) 与当前 16 键位冲突！");
+            }
+            return warnings;
+        }
+
+        public static ModSettings Load(string modDir)
+        {
+            string path = Path.Combine(modDir, "settings.json");
+            if (File.Exists(path))
+            {
+                try
+                {
+                    string json = File.ReadAllText(path);
+                    var loaded = JsonConvert.DeserializeObject<ModSettings>(json);
+                    if (loaded != null) return loaded;
+                }
+                catch
+                {
+                    // Fall back to defaults on corrupt JSON
+                }
+            }
+            return new ModSettings();
+        }
+
+        public void Save(string modDir)
+        {
+            try
+            {
+                Directory.CreateDirectory(modDir);
+                string path = Path.Combine(modDir, "settings.json");
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, JsonConvert.SerializeObject(this, Formatting.Indented));
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
+            }
+            catch (Exception ex)
+            {
+                Main.LogWarning("Failed to save settings: " + ex.Message);
+            }
+        }
+
+        public static List<TileOverrideRule> LoadChartOverrides(string modDir, string chartFingerprint)
+        {
+            if (string.IsNullOrWhiteSpace(chartFingerprint)) return new List<TileOverrideRule>();
+            string path = Path.Combine(modDir, "Overrides", chartFingerprint + ".json");
+            if (!File.Exists(path)) return new List<TileOverrideRule>();
+            try
+            {
+                var list = JsonConvert.DeserializeObject<List<TileOverrideRule>>(File.ReadAllText(path));
+                return list ?? new List<TileOverrideRule>();
+            }
+            catch
+            {
+                return new List<TileOverrideRule>();
+            }
+        }
+
+        public static void SaveChartOverrides(string modDir, string chartFingerprint, List<TileOverrideRule> rules)
+        {
+            if (string.IsNullOrWhiteSpace(chartFingerprint)) return;
+            try
+            {
+                string dir = Path.Combine(modDir, "Overrides");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, chartFingerprint + ".json");
+                File.WriteAllText(path, JsonConvert.SerializeObject(rules ?? new List<TileOverrideRule>(), Formatting.Indented));
+            }
+            catch (Exception ex)
+            {
+                Main.LogWarning("Failed to save chart overrides: " + ex.Message);
+            }
+        }
+    }
+}
