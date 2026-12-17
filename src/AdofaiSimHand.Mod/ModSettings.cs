@@ -171,22 +171,56 @@ namespace AdofaiSimHand.Mod
             return warnings;
         }
 
+        private static bool TryDeserializeJsonFile<T>(string path, out T result, out string error) where T : class
+        {
+            result = null;
+            error = null;
+            if (!File.Exists(path))
+                return false;
+            try
+            {
+                string json = File.ReadAllText(path);
+                result = JsonConvert.DeserializeObject<T>(json);
+                if (result == null)
+                {
+                    error = "JSON 内容为空或 null";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
         public static ModSettings Load(string modDir)
         {
             string path = Path.Combine(modDir, "settings.json");
+            string backupPath = path + ".bak";
+
             if (File.Exists(path))
             {
-                try
+                if (TryDeserializeJsonFile(path, out ModSettings loaded, out string primaryErr))
+                    return loaded;
+
+                if (TryDeserializeJsonFile(backupPath, out ModSettings recovered, out string backupErr))
                 {
-                    string json = File.ReadAllText(path);
-                    var loaded = JsonConvert.DeserializeObject<ModSettings>(json);
-                    if (loaded != null) return loaded;
+                    Main.LogWarning($"[Settings] 主配置文件 settings.json 已损坏 ({primaryErr})，已从有效备份 settings.json.bak 恢复配置。");
+                    return recovered;
                 }
-                catch
-                {
-                    // Fall back to defaults on corrupt JSON
-                }
+
+                Main.LogWarning($"[Settings] 主配置文件 settings.json 已损坏 ({primaryErr}) 且无有效备份{(backupErr != null ? " (" + backupErr + ")" : "")}，已回退默认配置。");
+                return new ModSettings();
             }
+
+            if (TryDeserializeJsonFile(backupPath, out ModSettings backupOnly, out _))
+            {
+                Main.LogWarning("[Settings] 未找到主配置文件 settings.json，已从 settings.json.bak 恢复配置。");
+                return backupOnly;
+            }
+
             return new ModSettings();
         }
 
@@ -220,21 +254,43 @@ namespace AdofaiSimHand.Mod
         }
 
         public static List<TileOverrideRule> LoadChartOverrides(string modDir, string chartFingerprint, string legacyFingerprint = null)
+            => LoadChartOverrides(modDir, chartFingerprint, legacyFingerprint, out _);
+
+        public static List<TileOverrideRule> LoadChartOverrides(string modDir, string chartFingerprint, string legacyFingerprint, out string loadWarning)
         {
+            loadWarning = null;
             if (string.IsNullOrWhiteSpace(chartFingerprint)) return new List<TileOverrideRule>();
             string dir = Path.Combine(modDir, "Overrides");
             string path = Path.Combine(dir, chartFingerprint + ".json");
+            string backupPath = path + ".bak";
+
             if (File.Exists(path))
             {
-                try
+                if (TryDeserializeJsonFile(path, out List<TileOverrideRule> list, out string primaryErr))
                 {
-                    var list = JsonConvert.DeserializeObject<List<TileOverrideRule>>(File.ReadAllText(path));
-                    return list ?? new List<TileOverrideRule>();
+                    list.RemoveAll(r => r == null);
+                    return list;
                 }
-                catch
+
+                if (TryDeserializeJsonFile(backupPath, out List<TileOverrideRule> recovered, out string backupErr))
                 {
-                    return new List<TileOverrideRule>();
+                    recovered.RemoveAll(r => r == null);
+                    loadWarning = $"局部覆写主文件 ({chartFingerprint}.json) 已损坏 ({primaryErr})，已从有效备份恢复 {recovered.Count} 条规则（未自动覆盖原文件）。";
+                    Main.LogWarning("[Overrides] " + loadWarning);
+                    return recovered;
                 }
+
+                loadWarning = $"局部覆写主文件 ({chartFingerprint}.json) 已损坏 ({primaryErr}) 且无有效备份{(backupErr != null ? " (" + backupErr + ")" : "")}，已暂用空规则（未覆盖磁盘原文件）。";
+                Main.LogWarning("[Overrides] " + loadWarning);
+                return new List<TileOverrideRule>();
+            }
+
+            if (TryDeserializeJsonFile(backupPath, out List<TileOverrideRule> backupOnly, out _))
+            {
+                backupOnly.RemoveAll(r => r == null);
+                loadWarning = $"未找到局部覆写主文件 ({chartFingerprint}.json)，已从备份恢复 {backupOnly.Count} 条规则。";
+                Main.LogWarning("[Overrides] " + loadWarning);
+                return backupOnly;
             }
 
             // Seamlessly migrate legacy v1 override files created before TileBpm & BeatNumber joined ChartFingerprint
@@ -242,20 +298,16 @@ namespace AdofaiSimHand.Mod
                 !string.Equals(legacyFingerprint, chartFingerprint, StringComparison.Ordinal))
             {
                 string legacyPath = Path.Combine(dir, legacyFingerprint + ".json");
-                if (File.Exists(legacyPath))
+                string legacyBackup = legacyPath + ".bak";
+                bool gotLegacy = TryDeserializeJsonFile(legacyPath, out List<TileOverrideRule> legacyList, out _);
+                if (!gotLegacy && File.Exists(legacyBackup))
+                    gotLegacy = TryDeserializeJsonFile(legacyBackup, out legacyList, out _);
+                if (gotLegacy)
                 {
-                    try
-                    {
-                        var list = JsonConvert.DeserializeObject<List<TileOverrideRule>>(File.ReadAllText(legacyPath))
-                            ?? new List<TileOverrideRule>();
-                        SaveChartOverrides(modDir, chartFingerprint, list);
-                        Main.Log($"[Overrides] Migrated legacy overrides {legacyFingerprint} -> {chartFingerprint} ({list.Count} rules).");
-                        return list;
-                    }
-                    catch
-                    {
-                        return new List<TileOverrideRule>();
-                    }
+                    legacyList.RemoveAll(r => r == null);
+                    SaveChartOverrides(modDir, chartFingerprint, legacyList);
+                    Main.Log($"[Overrides] Migrated legacy overrides {legacyFingerprint} -> {chartFingerprint} ({legacyList.Count} rules).");
+                    return legacyList;
                 }
             }
 

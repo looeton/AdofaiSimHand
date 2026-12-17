@@ -1,5 +1,7 @@
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using AdofaiSimHand.Core.Chart;
 using AdofaiSimHand.Core.Export;
 using AdofaiSimHand.Core.Layout;
@@ -305,6 +307,108 @@ namespace AdofaiSimHand.Tests
             var warm4 = eng4.Plan(boundary, layout, s4);
             var fresh4 = new Human16KPlanner().Plan(boundary, layout, s4);
             Assert.Equal(fresh4.Hits.Select(h => h.PhysicalKey), warm4.Hits.Select(h => h.PhysicalKey));
+        }
+
+        [Fact]
+        public void PlannerCache_SameTimingDifferentChartName_RebindsChartNameForExportAndSpeedProjection()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var tiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200, BeatNumber = 0.0 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.1, TileBpm = 200, BeatNumber = 0.333 }
+            };
+            string fp = ChartTimeline.ComputeFingerprint(tiles, 200);
+            var engine = new Human16KPlanner();
+
+            var chartA = new ChartTimeline { ChartName = "ChartA", BaseBpm = 200, Tiles = tiles, ChartFingerprint = fp };
+            var chartB = new ChartTimeline { ChartName = "ChartB", BaseBpm = 200, Tiles = tiles, ChartFingerprint = fp };
+            var chartC = new ChartTimeline { ChartName = "ChartC", BaseBpm = 200, Tiles = tiles, ChartFingerprint = fp };
+
+            var planA = engine.Plan(chartA, layout, new PlannerSettings());
+            var planB = engine.Plan(chartB, layout, new PlannerSettings());
+            var planC = engine.Plan(chartC, layout, new PlannerSettings { PlaybackSpeed = 1.5 });
+
+            Assert.Equal("ChartA", planA.ChartName);
+            Assert.Equal("ChartB", planB.ChartName);
+            Assert.Equal("ChartC", planC.ChartName);
+            Assert.Contains("\"chartName\": \"ChartB\"", PlanExporter.ToJson(planB));
+            Assert.Contains("ChartB", PlanExporter.ToMarkdown(planB));
+            Assert.Contains("\"chartName\": \"ChartC\"", PlanExporter.ToJson(planC));
+            // Original cached ChartA plan returned earlier must remain unmodified
+            Assert.Equal("ChartA", planA.ChartName);
+        }
+
+        [Fact]
+        public void PlanExporter_CompareWithReferenceSample_HandlesMultiTapChordsInOriginalAndReversedOrder()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var tiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200, TapsNeeded = 2 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.5, TileBpm = 200, TapsNeeded = 1 }
+            };
+            var chart = new ChartTimeline
+            {
+                ChartName = "ChordCompare",
+                BaseBpm = 200,
+                Tiles = tiles,
+                ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 200)
+            };
+            var plan = new Human16KPlanner().Plan(chart, layout, new PlannerSettings());
+            Assert.Equal(3, plan.Hits.Count);
+
+            var origSample = plan.Hits.Select(h => new ReferenceSamplePoint
+            {
+                TileIndex = h.TileIndex,
+                Hand = h.AssignedHand,
+                Key = h.PhysicalKey,
+                TabubSize = h.TabubLength
+            }).ToArray();
+
+            var rOrig = PlanExporter.CompareWithReferenceSample(plan, origSample);
+            Assert.Equal(3, rOrig.ComparedHits);
+            Assert.Equal(1.0, rOrig.ExactKeyAgreementRate, 6);
+            Assert.Equal(1.0, rOrig.HandSwitchAgreementRate, 6);
+            Assert.Equal(1.0, rOrig.TabubSizeAgreementRate, 6);
+
+            // Reversed order of the two members of Tile 1's chord MUST also yield 100%!
+            var reversedSample = new[] { origSample[1], origSample[0], origSample[2] };
+            var rRev = PlanExporter.CompareWithReferenceSample(plan, reversedSample);
+            Assert.Equal(3, rRev.ComparedHits);
+            Assert.Equal(1.0, rRev.ExactKeyAgreementRate, 6);
+            Assert.Equal(1.0, rRev.HandSwitchAgreementRate, 6);
+            Assert.Equal(1.0, rRev.TabubSizeAgreementRate, 6);
+
+            // Extra duplicate sample point on Tile 2 cannot double-match Tile 2's single hit
+            var extraDup = new[] { origSample[0], origSample[1], origSample[2], origSample[2] };
+            var rDup = PlanExporter.CompareWithReferenceSample(plan, extraDup);
+            Assert.Equal(3, rDup.ComparedHits);
+            Assert.Equal(1.0, rDup.ExactKeyAgreementRate, 6);
+        }
+
+        [Fact]
+        public void PlannerCache_EnforcesBoundedLruCapacityUnderRepeatedParameterChanges()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var chart = MakeSampleChart();
+            var engine = new Human16KPlanner();
+            var cacheField = typeof(Human16KPlanner).GetField("_cache", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(cacheField);
+
+            var settings = new PlannerSettings();
+            for (int i = 1; i <= 25; i++)
+            {
+                settings.MaxIndexBpm = 700 + i;
+                engine.Plan(chart, layout, settings);
+            }
+
+            var dict = (IDictionary)cacheField.GetValue(engine);
+            Assert.True(dict.Count <= engine.MaxCacheEntries);
+            Assert.Equal(Human16KPlanner.DefaultMaxCacheEntries, dict.Count);
+
+            engine.ClearCache();
+            Assert.Empty(dict);
         }
     }
 }

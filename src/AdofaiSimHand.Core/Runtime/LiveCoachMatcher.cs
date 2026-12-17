@@ -55,7 +55,7 @@ namespace AdofaiSimHand.Core.Runtime
         private readonly List<int> _tentativelySkippedAtLastTime = new List<int>();
 
         private const double DueToleranceSec = 1e-8;
-        private const double BatchWrongKeyFutureToleranceSec = 0.025;
+        private const double WrongKeyFutureToleranceSec = 0.025;
 
         public double MatchWindowMs { get; set; } = 120.0;
         public int RealignLookaheadHits { get; set; } = 6;
@@ -167,8 +167,7 @@ namespace AdofaiSimHand.Core.Runtime
                 _scanCursor++;
 
             double windowSec = MatchWindowMs / 1000.0;
-            int lookahead = Math.Max(RealignLookaheadHits, nKeys + 4);
-            int limit = Math.Min(_plan.Hits.Count, _scanCursor + Math.Max(1, lookahead));
+            int limit = ComputeSearchLimit(pressTimeSec, windowSec, nKeys + 4);
 
             var assignedHitForKey = new int[nKeys];
             for (int k = 0; k < nKeys; k++) assignedHitForKey[k] = -1;
@@ -257,7 +256,7 @@ namespace AdofaiSimHand.Core.Runtime
                 {
                     if (_matchedHits[i] || claimedHits.Contains(i)) continue;
                     var h = _plan.Hits[i];
-                    if (h.PressTimeSec > pressTimeSec + BatchWrongKeyFutureToleranceSec &&
+                    if (h.PressTimeSec > pressTimeSec + WrongKeyFutureToleranceSec &&
                         !claimedChordGroups.Contains(h.ChordGroupId))
                         continue;
                     double absErrSec = Math.Abs(pressTimeSec - h.PressTimeSec);
@@ -397,7 +396,7 @@ namespace AdofaiSimHand.Core.Runtime
 
             int bestIdx = -1;
             double bestScore = double.PositiveInfinity;
-            int limit = Math.Min(_plan.Hits.Count, _scanCursor + Math.Max(1, RealignLookaheadHits));
+            int limit = ComputeSearchLimit(pressTimeSec, windowSec, minHitsAhead: 1);
 
             bool hasDueExact = false;
             for (int i = _scanCursor; i < limit; i++)
@@ -420,6 +419,12 @@ namespace AdofaiSimHand.Core.Runtime
                 double absErrSec = Math.Abs(pressTimeSec - h.PressTimeSec);
                 if (absErrSec > windowSec) continue;
 
+                bool isExactKey = h.PhysicalKey == pressedKey;
+                // Unified wrong-key future guard (same 25 ms limit as multi-key frames):
+                // prevents a stray wrong key in a separate frame from stealing a future tile.
+                if (!isExactKey && h.PressTimeSec > pressTimeSec + WrongKeyFutureToleranceSec)
+                    continue;
+
                 int skippedGroups = 0;
                 int lastSkippedGroupId = int.MinValue;
                 for (int p = _scanCursor; p < i; p++)
@@ -434,7 +439,7 @@ namespace AdofaiSimHand.Core.Runtime
                 }
 
                 double keyPenalty;
-                if (h.PhysicalKey == pressedKey)
+                if (isExactKey)
                     keyPenalty = 0.0;
                 else if (playerHand.HasValue && h.AssignedHand == playerHand.Value)
                     keyPenalty = 18.0;
@@ -442,9 +447,14 @@ namespace AdofaiSimHand.Core.Runtime
                     keyPenalty = 24.0;
 
                 bool isFutureHit = h.PressTimeSec > pressTimeSec + DueToleranceSec;
-                double skipWeight = (h.PhysicalKey == pressedKey && !isFutureHit)
-                    ? 8.0
-                    : 14.0;
+                double skipPenalty;
+                if (isExactKey && !isFutureHit)
+                    skipPenalty = Math.Min(skippedGroups * 2.0, 12.0);
+                else if (isExactKey)
+                    skipPenalty = Math.Min(skippedGroups * 14.0, 28.0);
+                else
+                    skipPenalty = skippedGroups * 14.0;
+
                 double earlySkipPenalty = 0.0;
                 if (skippedGroups > 0 && isFutureHit)
                 {
@@ -452,7 +462,7 @@ namespace AdofaiSimHand.Core.Runtime
                     earlySkipPenalty = hasDueExact ? (40.0 + futureMs) : futureMs;
                 }
 
-                double score = absErrSec * 1000.0 + keyPenalty + skippedGroups * skipWeight + earlySkipPenalty;
+                double score = absErrSec * 1000.0 + keyPenalty + skipPenalty + earlySkipPenalty;
 
                 if (score < bestScore)
                 {
@@ -491,6 +501,15 @@ namespace AdofaiSimHand.Core.Runtime
             return CommitMatch(bestIdx, pressedKey, playerHand, pressTimeSec, skipped);
         }
 
+        private int ComputeSearchLimit(double pressTimeSec, double windowSec, int minHitsAhead)
+        {
+            int end = Math.Min(_plan.Hits.Count, _scanCursor + Math.Max(1, Math.Max(RealignLookaheadHits, minHitsAhead)));
+            double maxTimeSec = pressTimeSec + windowSec + 1e-9;
+            while (end < _plan.Hits.Count && _plan.Hits[end].PressTimeSec <= maxTimeSec)
+                end++;
+            return end;
+        }
+
         private double ScoreBatchExactCandidate(int hitIdx, double pressTimeSec)
         {
             var h = _plan.Hits[hitIdx];
@@ -510,13 +529,14 @@ namespace AdofaiSimHand.Core.Runtime
                 }
             }
 
+            double skipPenalty = Math.Min(skippedDueGroups * 2.0, 12.0);
             if (h.PressTimeSec > pressTimeSec + DueToleranceSec)
             {
                 double futureMs = (h.PressTimeSec - pressTimeSec) * 1000.0;
-                return absErrMs + skippedDueGroups * 8.0 + 40.0 + futureMs;
+                return absErrMs + skipPenalty + 40.0 + futureMs;
             }
 
-            return absErrMs + skippedDueGroups * 8.0;
+            return absErrMs + skipPenalty;
         }
 
         private CoachMatchFeedback CommitMatch(int hitIdx, VirtualKeyCode pressedKey, HandSide? playerHand, double pressTimeSec, int skippedMissed)

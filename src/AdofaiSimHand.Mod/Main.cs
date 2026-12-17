@@ -94,6 +94,7 @@ namespace AdofaiSimHand.Mod
 
         private static void OnSaveGUI(UnityModManager.ModEntry modEntry)
         {
+            ModSettingsGui.FlushPendingChanges();
             Settings?.Save(ModDir);
         }
 

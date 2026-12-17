@@ -616,5 +616,77 @@ namespace AdofaiSimHand.Tests
             Assert.Equal(1, matcher.RealPlayerStats.ExtraUnmatchedCount);
             Assert.Equal(0, matcher.RealPlayerStats.MissedRecommendedCount);
         }
+
+        [Fact]
+        public void CoachMatcher_SingleFrameExtraWrongKey_DoesNotStealFutureTile_WhileEarlyExactStillMatches()
+        {
+            // Round 5 regression: 0ms E, 100ms P. Stray Alpha1 arriving in its own frame at 16ms MUST be ExtraUnmatched,
+            // leaving on-time P @ 100ms to match Tile 2!
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var plan = new Human16KPlanner().Plan(MakeTimesMs(0, 100), layout, new PlannerSettings());
+
+            var matcher = new LiveCoachMatcher();
+            matcher.Reset(plan, layout);
+
+            matcher.ObserveTimelineClock(0.0);
+            var hit1 = matcher.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.E }, 0.0)[0];
+            matcher.ObserveTimelineClock(0.016);
+            var extra = matcher.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.Alpha1 }, 0.016)[0];
+            matcher.ObserveTimelineClock(0.100);
+            var hit2 = matcher.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.P }, 0.100)[0];
+            matcher.ObserveTimelineClock(0.500);
+
+            Assert.True(hit1.Matched && hit1.ExactKeyMatched && hit1.MatchedTileIndex == 1);
+            Assert.False(extra.Matched);
+            Assert.Equal(-1, extra.MatchedTileIndex);
+            Assert.True(hit2.Matched && hit2.ExactKeyMatched && hit2.MatchedTileIndex == 2);
+            Assert.Equal(2, matcher.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(1, matcher.RealPlayerStats.ExtraUnmatchedCount);
+            Assert.Equal(0, matcher.RealPlayerStats.MissedRecommendedCount);
+
+            // Early EXACT key (P at 40ms, 60ms early inside 120ms MatchWindowMs) MUST still match Tile 2!
+            var earlyMatcher = new LiveCoachMatcher();
+            earlyMatcher.Reset(plan, layout);
+            earlyMatcher.ObserveTimelineClock(0.0);
+            earlyMatcher.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.E }, 0.0);
+            earlyMatcher.ObserveTimelineClock(0.040);
+            var earlyP = earlyMatcher.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.P }, 0.040)[0];
+            Assert.True(earlyP.Matched && earlyP.ExactKeyMatched && earlyP.MatchedTileIndex == 2);
+            Assert.Equal(-60.0, earlyP.TimingOffsetMs, 3);
+        }
+
+        [Fact]
+        public void CoachMatcher_DenseBurstRealignment_BeyondSixMissedHits_AlignsExactTargetHit()
+        {
+            // Round 5 regression: 7-hit dense burst 0..90ms (15ms step), default RealignLookaheadHits=6.
+            // Missing first 6 hits and hitting exact 7th key at 90ms MUST align to Tile 7 (not Tile 6)!
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var planner = new Human16KPlanner();
+            var settings = new PlannerSettings { StartingHand = HandSide.Right };
+
+            var plan7 = planner.Plan(MakeTimesMs(0, 15, 30, 45, 60, 75, 90), layout, settings);
+            var m7 = new LiveCoachMatcher();
+            m7.Reset(plan7, layout);
+            Assert.Equal(6, m7.RealignLookaheadHits);
+            m7.ObserveTimelineClock(0.090);
+            var fb7 = m7.RecordRealPlayerFramePresses(new[] { plan7.Hits[6].PhysicalKey }, 0.090)[0];
+            Assert.True(fb7.Matched && fb7.ExactKeyMatched);
+            Assert.Equal(7, fb7.MatchedTileIndex);
+            Assert.Equal(6, fb7.SkippedMissedCount);
+            Assert.Equal(6, m7.RealPlayerStats.MissedRecommendedCount);
+            Assert.Equal(1, m7.RealPlayerStats.ExactKeyMatchedCount);
+
+            // Stress test: 12-hit dense burst 0..88ms (8ms step), miss first 11 hits, press exact 12th key at 88ms!
+            var times12 = Enumerable.Range(0, 12).Select(i => i * 8.0).ToArray();
+            var plan12 = planner.Plan(MakeTimesMs(times12), layout, settings);
+            var m12 = new LiveCoachMatcher();
+            m12.Reset(plan12, layout);
+            m12.ObserveTimelineClock(0.088);
+            var fb12 = m12.RecordRealPlayerFramePresses(new[] { plan12.Hits[11].PhysicalKey }, 0.088)[0];
+            Assert.True(fb12.Matched && fb12.ExactKeyMatched);
+            Assert.Equal(12, fb12.MatchedTileIndex);
+            Assert.Equal(11, fb12.SkippedMissedCount);
+            Assert.Equal(11, m12.RealPlayerStats.MissedRecommendedCount);
+        }
     }
 }

@@ -435,8 +435,22 @@ namespace AdofaiSimHand.Tests
                 ChartFingerprint = "HMT1"
             };
 
-            // 1) With ONLY RollSlide on LeftThumb (C->Space): Tile #2 forced to Space MUST FAIL because C is a mandatory hold!
+            // 1) With ONLY RollSlide on LeftThumb (C->Space, restricting C to LeftThumb so no alt actuator masks it):
+            //    Tile #2 forced to Space MUST FAIL because C is a mandatory hold!
             var rollOnlyLayout = Key16Presets.CreateJipper16KJrpDefault().Clone();
+            var oldSlot10 = rollOnlyLayout.Slots[10];
+            rollOnlyLayout.Slots[10] = new Key16Slot
+            {
+                SlotIndex = oldSlot10.SlotIndex,
+                DisplayRow = oldSlot10.DisplayRow,
+                DisplayCol = oldSlot10.DisplayCol,
+                Hand = oldSlot10.Hand,
+                HandCol = oldSlot10.HandCol,
+                DefaultActuator = ActuatorId.LeftThumb,
+                CandidateActuators = new[] { ActuatorId.LeftThumb },
+                PhysicalKey = oldSlot10.PhysicalKey,
+                DisplayLabel = oldSlot10.DisplayLabel
+            };
             var settingsRoll = new PlannerSettings
             {
                 TileOverrides = new List<TileOverrideRule>
@@ -448,6 +462,12 @@ namespace AdofaiSimHand.Tests
             var planRoll = new Human16KPlanner().Plan(chart, rollOnlyLayout, settingsRoll);
             Assert.False(planRoll.Hits[1].IsExecutable);
             Assert.Contains(planRoll.Diagnostics, d => d.TileIndex == 2);
+
+            // 1b) With default Jipper 16K (C allows LeftIndex fallback): planner smartly uses LeftIndex on C to avoid preempting LeftThumb on Space!
+            var planAltActuator = new Human16KPlanner().Plan(chart, Key16Presets.CreateJipper16KJrpDefault(), settingsRoll);
+            Assert.True(planAltActuator.CanAutoExecute);
+            Assert.Equal(ActuatorId.LeftIndex, planAltActuator.Hits[0].ResolvedActuator);
+            Assert.Equal(ActuatorId.LeftThumb, planAltActuator.Hits[1].ResolvedActuator);
 
             // 2) If Tile #1 holds Space (LeftThumb, 0..2000ms) and Tile #2 double-presses C (LeftThumb, 10..70ms),
             // then Tile #3 forced to Space at 300ms MUST still see Tile #1 holding Space & LeftThumb -> infeasible!
@@ -789,6 +809,62 @@ namespace AdofaiSimHand.Tests
             Assert.Equal(HandSide.Right, plan.Hits[2].AssignedHand);
             Assert.Equal(HandSide.Right, plan.Hits[3].AssignedHand);
             Assert.NotEqual(plan.Hits[2].PhysicalKey, plan.Hits[3].PhysicalKey);
+        }
+
+        [Fact]
+        public void TwoKeyBudget_OnlyLastTileForcedRight_AvoidsCooldownPreemptionAndStaysExecutable()
+        {
+            // Round 5 regression: Jipper 16K, StartingHand=Right, PracticeMaxTotalKeys=2, times 0/200/500/520ms.
+            // Only Tile 4 (520ms) is forced Right. Tile 3 (500ms, unlocked) MUST yield P and use Left E so P is
+            // free for Tile 4 without adding a 3rd key or relaxing key cooldown!
+            var chart = MakeBurstMs(new double[] { 0, 200, 500, 520 });
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var budgetCfg = new KeyBudgetConfig { PracticeMaxTotalKeys = 2 };
+            var settings = new PlannerSettings
+            {
+                StartingHand = HandSide.Right,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 4, EndTileIndex = 4, ForceHand = HandSide.Right }
+                }
+            };
+
+            var plan = new Human16KPlanner().Plan(chart, layout, settings, new EffectiveGameRules(), budgetCfg);
+
+            Assert.True(plan.CanAutoExecute);
+            Assert.Empty(plan.Diagnostics);
+            Assert.Equal(2, plan.DistinctKeysUsedCount);
+            Assert.Equal(HandSide.Left, plan.Hits[2].AssignedHand);
+            Assert.Equal(HandSide.Right, plan.Hits[3].AssignedHand);
+            Assert.Equal(
+                new[] { VirtualKeyCode.P, VirtualKeyCode.E, VirtualKeyCode.E, VirtualKeyCode.P },
+                plan.Hits.Select(h => h.PhysicalKey).ToArray());
+
+            // Verify zero cooldown violations on every repeated key
+            var lastReleaseByKey = new Dictionary<VirtualKeyCode, double>();
+            foreach (var h in plan.Hits)
+            {
+                if (lastReleaseByKey.TryGetValue(h.PhysicalKey, out double prevRel))
+                    Assert.True(h.PressTimeSec >= prevRel + (settings.MinKeyResetCooldownMs / 1000.0) - 1e-6);
+                lastReleaseByKey[h.PhysicalKey] = h.ReleaseTimeSec;
+            }
+
+            // Also verify direct ForcePhysicalKey preemption avoidance with AllowHoldShorteningForFeasibility=false
+            var chartNoShorten = MakeBurstMs(new double[] { 0, 200, 480, 520 });
+            var settingsNoShorten = new PlannerSettings
+            {
+                StartingHand = HandSide.Right,
+                AllowHoldShorteningForFeasibility = false,
+                TileOverrides = new List<TileOverrideRule>
+                {
+                    new TileOverrideRule { StartTileIndex = 4, EndTileIndex = 4, ForcePhysicalKey = VirtualKeyCode.P }
+                }
+            };
+            var planNoShorten = new Human16KPlanner().Plan(chartNoShorten, layout, settingsNoShorten, new EffectiveGameRules(), budgetCfg);
+            Assert.True(planNoShorten.CanAutoExecute);
+            Assert.Equal(2, planNoShorten.DistinctKeysUsedCount);
+            Assert.Equal(VirtualKeyCode.E, planNoShorten.Hits[2].PhysicalKey);
+            Assert.Equal(VirtualKeyCode.P, planNoShorten.Hits[3].PhysicalKey);
         }
     }
 }

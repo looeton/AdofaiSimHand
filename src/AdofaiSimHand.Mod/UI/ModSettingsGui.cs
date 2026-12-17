@@ -25,6 +25,39 @@ namespace AdofaiSimHand.Mod.UI
         public static void CancelKeyCapture() { _capturingSlot = -1; }
         private static JipperImportPreview _pendingImportPreview;
         private static string _statusBanner = "";
+        private static bool _pendingPlanRebuild;
+        private static bool _pendingSettingsSave;
+        private static float _pendingFlushAtUnscaled;
+        private const float SliderDebounceSec = 0.18f;
+
+        public static void FlushPendingChanges()
+        {
+            if (!_pendingPlanRebuild && !_pendingSettingsSave)
+                return;
+            bool needRebuild = _pendingPlanRebuild;
+            bool needSave = _pendingSettingsSave;
+            _pendingPlanRebuild = false;
+            _pendingSettingsSave = false;
+            if (needRebuild)
+                SimHandController.Instance?.InvalidateAndRebuildPlan(false);
+            if (needSave)
+                Main.Settings?.Save(Main.ModDir);
+        }
+
+        private static void ScheduleDeferredChange(bool requiresPlanRebuild)
+        {
+            if (requiresPlanRebuild) _pendingPlanRebuild = true;
+            _pendingSettingsSave = true;
+            _pendingFlushAtUnscaled = Time.unscaledTime + SliderDebounceSec;
+        }
+
+        private static void FlushPendingIfReady()
+        {
+            if (!_pendingPlanRebuild && !_pendingSettingsSave)
+                return;
+            if (!UnityEngine.Input.GetMouseButton(0) || Time.unscaledTime >= _pendingFlushAtUnscaled)
+                FlushPendingChanges();
+        }
 
         // New tile override form state
         private static string _ovStartStr = "1";
@@ -43,6 +76,7 @@ namespace AdofaiSimHand.Mod.UI
             int nextTab = GUILayout.Toolbar(_activeTab, Tabs);
             if (nextTab != _activeTab)
             {
+                FlushPendingChanges();
                 _activeTab = nextTab;
                 _capturingSlot = -1;
             }
@@ -62,6 +96,8 @@ namespace AdofaiSimHand.Mod.UI
                 case 3: DrawOverridesTab(s, ctrl); break;
                 case 4: DrawHudExportAuditTab(s, ctrl); break;
             }
+
+            FlushPendingIfReady();
         }
 
         private static void DrawModeAndSafetyTab(ModSettings s, SimHandController ctrl)
@@ -238,8 +274,7 @@ namespace AdofaiSimHand.Mod.UI
             if (newCap != s.PracticeMaxTotalKeys)
             {
                 s.PracticeMaxTotalKeys = newCap;
-                ctrl?.InvalidateAndRebuildPlan(false);
-                s.Save(Main.ModDir);
+                ScheduleDeferredChange(requiresPlanRebuild: true);
             }
             GUILayout.EndHorizontal();
         }
@@ -290,13 +325,14 @@ namespace AdofaiSimHand.Mod.UI
             if (cs != (int)s.CanHitEndStrategy) { s.CanHitEndStrategy = (AllowEndTapStrategy)cs; changed = true; }
             GUILayout.EndHorizontal();
 
-            changed |= SliderDouble("基准 MaxIndex BPM（单一默认校准阈值）", ref s.MaxIndexBpm, 200, 1600, "F0");
-            changed |= SliderDouble("额外禁滚门槛 NeverRoll BPM (0=关)", ref s.NeverRollBpm, 0, 2000, "F0");
-            changed |= SliderDouble("额外必滚门槛 AlwaysRoll BPM (0=关)", ref s.AlwaysRollBpm, 0, 2000, "F0");
-            changed |= SliderDouble("固定停顿回起手 IdleReset ms (0=自动公式)", ref s.FixedIdleResetMs, 0, 600, "F0");
-            changed |= SliderDouble("基准按压 HoldTime BPM (1000=60ms)", ref s.HoldTimeBpm, 400, 2500, "F0");
-            changed |= SliderDouble("最小物理按压 MinHold ms", ref s.MinHoldMs, 8, 40, "F0");
-            changed |= SliderDouble("单键回弹冷却 Cooldown ms", ref s.MinKeyResetCooldownMs, 8, 60, "F0");
+            bool sliderChanged = false;
+            sliderChanged |= SliderDouble("基准 MaxIndex BPM（单一默认校准阈值）", ref s.MaxIndexBpm, 200, 1600, "F0");
+            sliderChanged |= SliderDouble("额外禁滚门槛 NeverRoll BPM (0=关)", ref s.NeverRollBpm, 0, 2000, "F0");
+            sliderChanged |= SliderDouble("额外必滚门槛 AlwaysRoll BPM (0=关)", ref s.AlwaysRollBpm, 0, 2000, "F0");
+            sliderChanged |= SliderDouble("固定停顿回起手 IdleReset ms (0=自动公式)", ref s.FixedIdleResetMs, 0, 600, "F0");
+            sliderChanged |= SliderDouble("基准按压 HoldTime BPM (1000=60ms)", ref s.HoldTimeBpm, 400, 2500, "F0");
+            sliderChanged |= SliderDouble("最小物理按压 MinHold ms", ref s.MinHoldMs, 8, 40, "F0");
+            sliderChanged |= SliderDouble("单键回弹冷却 Cooldown ms", ref s.MinKeyResetCooldownMs, 8, 60, "F0");
 
             bool adaptive = GUILayout.Toggle(s.AdaptiveTierMode, " 阶梯自适应（1-4 连优先舒适单排，5-8 连/超高速展开双排 16K）");
             if (adaptive != s.AdaptiveTierMode) { s.AdaptiveTierMode = adaptive; changed = true; }
@@ -319,8 +355,14 @@ namespace AdofaiSimHand.Mod.UI
 
             if (changed)
             {
+                _pendingPlanRebuild = false;
+                _pendingSettingsSave = false;
                 ctrl?.InvalidateAndRebuildPlan(false);
                 s.Save(Main.ModDir);
+            }
+            else if (sliderChanged)
+            {
+                ScheduleDeferredChange(requiresPlanRebuild: true);
             }
         }
 
@@ -333,6 +375,17 @@ namespace AdofaiSimHand.Mod.UI
             }
 
             GUILayout.Label($"<b>当前谱面:</b> {ctrl.CurrentContext.Timeline.ChartName} (指纹: {ctrl.CurrentContext.Timeline.ChartFingerprint})");
+            if (!string.IsNullOrEmpty(ctrl.OverrideLoadWarning))
+            {
+                GUILayout.BeginHorizontal("box");
+                GUILayout.Label($"<color=yellow>{ctrl.OverrideLoadWarning}</color>");
+                if (ctrl.CurrentChartOverrides.Count > 0 && GUILayout.Button("写回修复主文件", GUILayout.Width(116)))
+                {
+                    ctrl.TryApplyChartOverrides(new List<TileOverrideRule>(ctrl.CurrentChartOverrides), out string repairMsg);
+                    _statusBanner = repairMsg;
+                }
+                GUILayout.EndHorizontal();
+            }
             GUILayout.BeginHorizontal();
             GUILayout.Label("起始砖:", GUILayout.Width(52));
             _ovStartStr = GUILayout.TextField(_ovStartStr, GUILayout.Width(60));
@@ -403,13 +456,22 @@ namespace AdofaiSimHand.Mod.UI
             if (nextJrp != s.EnableJipperResourcePackBridge) { s.EnableJipperResourcePackBridge = nextJrp; visToggleChanged = true; }
             bool nextKv = GUILayout.Toggle(s.EnableStandaloneKeyViewerBridge, " 安全内注入时兼容独立版 KeyViewer");
             if (nextKv != s.EnableStandaloneKeyViewerBridge) { s.EnableStandaloneKeyViewerBridge = nextKv; visToggleChanged = true; }
-            visToggleChanged |= SliderFloat("HUD 缩放", ref s.HudScale, 0.5f, 1.8f);
-            visToggleChanged |= SliderFloat("HUD 不透明度", ref s.HudOpacity, 0.25f, 1.0f);
-            visToggleChanged |= SliderFloat("HUD 水平位置 X", ref s.HudPosX, 0.1f, 0.9f);
-            visToggleChanged |= SliderFloat("HUD 垂直位置 Y", ref s.HudPosY, 0.08f, 0.92f);
-            visToggleChanged |= SliderDouble("预告提前量 Lookahead (ms)", ref s.LookaheadMs, 150, 900, "F0");
-            visToggleChanged |= SliderDouble("最小视觉亮灯时长 (ms, 防60FPS丢闪)", ref s.MinVisualFlashMs, 15, 80, "F0");
-            if (visToggleChanged) s.Save(Main.ModDir);
+            bool visSliderChanged = false;
+            visSliderChanged |= SliderFloat("HUD 缩放", ref s.HudScale, 0.5f, 1.8f);
+            visSliderChanged |= SliderFloat("HUD 不透明度", ref s.HudOpacity, 0.25f, 1.0f);
+            visSliderChanged |= SliderFloat("HUD 水平位置 X", ref s.HudPosX, 0.1f, 0.9f);
+            visSliderChanged |= SliderFloat("HUD 垂直位置 Y", ref s.HudPosY, 0.08f, 0.92f);
+            visSliderChanged |= SliderDouble("预告提前量 Lookahead (ms)", ref s.LookaheadMs, 150, 900, "F0");
+            visSliderChanged |= SliderDouble("最小视觉亮灯时长 (ms, 防60FPS丢闪)", ref s.MinVisualFlashMs, 15, 80, "F0");
+            if (visToggleChanged)
+            {
+                _pendingSettingsSave = false;
+                s.Save(Main.ModDir);
+            }
+            else if (visSliderChanged)
+            {
+                ScheduleDeferredChange(requiresPlanRebuild: false);
+            }
 
             GUILayout.Space(6);
             GUILayout.Label("<b>导出当前谱面 16K 逐击诊断表</b>");

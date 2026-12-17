@@ -140,18 +140,74 @@ namespace AdofaiSimHand.Core.Export
             int tabubMatched = 0;
             int keyMatched = 0;
 
-            var hitByTile = new Dictionary<int, PlannedHit>();
+            var hitsByTile = new Dictionary<int, List<PlannedHit>>();
             foreach (var h in plan.Hits)
             {
-                if (!hitByTile.ContainsKey(h.TileIndex))
-                    hitByTile[h.TileIndex] = h;
+                if (!hitsByTile.TryGetValue(h.TileIndex, out var list))
+                {
+                    list = new List<PlannedHit>(1);
+                    hitsByTile[h.TileIndex] = list;
+                }
+                list.Add(h);
+            }
+
+            var sampleIndicesByTile = new Dictionary<int, List<int>>();
+            for (int i = 0; i < sample.Count; i++)
+            {
+                int tileIdx = sample[i].TileIndex;
+                if (!hitsByTile.ContainsKey(tileIdx)) continue;
+                if (!sampleIndicesByTile.TryGetValue(tileIdx, out var sList))
+                {
+                    sList = new List<int>(1);
+                    sampleIndicesByTile[tileIdx] = sList;
+                }
+                sList.Add(i);
+            }
+
+            // Match multi-member chords 1-to-1 per tile (order-independent, never reusing a PlannedHit).
+            var matchedPlanHits = new PlannedHit[sample.Count];
+            foreach (var kv in sampleIndicesByTile)
+            {
+                var planHits = hitsByTile[kv.Key];
+                var sampleIndices = kv.Value;
+                var usedPlan = new bool[planHits.Count];
+
+                void AssignPass(Func<ReferenceSamplePoint, PlannedHit, bool> predicate)
+                {
+                    for (int si = 0; si < sampleIndices.Count; si++)
+                    {
+                        int sIdx = sampleIndices[si];
+                        if (matchedPlanHits[sIdx] != null) continue;
+                        var sp = sample[sIdx];
+                        for (int pi = 0; pi < planHits.Count; pi++)
+                        {
+                            if (usedPlan[pi]) continue;
+                            if (predicate(sp, planHits[pi]))
+                            {
+                                usedPlan[pi] = true;
+                                matchedPlanHits[sIdx] = planHits[pi];
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                AssignPass((sp, ph) => ph.PhysicalKey == sp.Key && ph.AssignedHand == sp.Hand && ph.TabubLength == sp.TabubSize);
+                AssignPass((sp, ph) => ph.PhysicalKey == sp.Key);
+                AssignPass((sp, ph) => ph.AssignedHand == sp.Hand && ph.TabubLength == sp.TabubSize);
+                AssignPass((sp, ph) => ph.AssignedHand == sp.Hand);
+                AssignPass((sp, ph) => ph.TabubLength == sp.TabubSize);
+                AssignPass((_, _) => true);
             }
 
             PlannedHit prevPlan = null;
             ReferenceSamplePoint prevRef = null;
-            foreach (var sp in sample)
+            for (int i = 0; i < sample.Count; i++)
             {
-                if (!hitByTile.TryGetValue(sp.TileIndex, out var ph)) continue;
+                var ph = matchedPlanHits[i];
+                if (ph == null) continue;
+                var sp = sample[i];
+
                 compared++;
                 if (ph.TabubLength == sp.TabubSize) tabubMatched++;
                 if (ph.PhysicalKey == sp.Key) keyMatched++;

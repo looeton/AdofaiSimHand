@@ -104,9 +104,69 @@ namespace AdofaiSimHand.Core.Planner
     /// </summary>
     public sealed class Human16KPlanner
     {
-        private readonly Dictionary<string, FingeringPlan> _cache = new Dictionary<string, FingeringPlan>(StringComparer.Ordinal);
+        public const int DefaultMaxCacheEntries = 8;
 
-        public void ClearCache() => _cache.Clear();
+        private readonly Dictionary<string, FingeringPlan> _cache = new Dictionary<string, FingeringPlan>(StringComparer.Ordinal);
+        private readonly LinkedList<string> _cacheOrder = new LinkedList<string>();
+        private readonly Dictionary<string, LinkedListNode<string>> _cacheNodes = new Dictionary<string, LinkedListNode<string>>(StringComparer.Ordinal);
+        private int _maxCacheEntries = DefaultMaxCacheEntries;
+
+        public int MaxCacheEntries
+        {
+            get => _maxCacheEntries;
+            set
+            {
+                _maxCacheEntries = Math.Max(1, value);
+                TrimCacheIfNeeded();
+            }
+        }
+
+        public void ClearCache()
+        {
+            _cache.Clear();
+            _cacheOrder.Clear();
+            _cacheNodes.Clear();
+        }
+
+        private bool TryGetCachedPlan(string keyStr, out FingeringPlan cached)
+        {
+            if (!_cache.TryGetValue(keyStr, out cached))
+                return false;
+
+            if (_cacheNodes.TryGetValue(keyStr, out var node))
+            {
+                _cacheOrder.Remove(node);
+                _cacheOrder.AddFirst(node);
+            }
+            return true;
+        }
+
+        private void PutCachedPlan(string keyStr, FingeringPlan plan)
+        {
+            if (_cacheNodes.TryGetValue(keyStr, out var existing))
+            {
+                _cacheOrder.Remove(existing);
+                _cacheOrder.AddFirst(existing);
+                _cache[keyStr] = plan;
+                return;
+            }
+
+            var node = _cacheOrder.AddFirst(keyStr);
+            _cacheNodes[keyStr] = node;
+            _cache[keyStr] = plan;
+            TrimCacheIfNeeded();
+        }
+
+        private void TrimCacheIfNeeded()
+        {
+            while (_cache.Count > _maxCacheEntries && _cacheOrder.Last != null)
+            {
+                string evictKey = _cacheOrder.Last.Value;
+                _cacheOrder.RemoveLast();
+                _cacheNodes.Remove(evictKey);
+                _cache.Remove(evictKey);
+            }
+        }
 
         public FingeringPlan Plan(
             ChartTimeline chart,
@@ -126,12 +186,12 @@ namespace AdofaiSimHand.Core.Planner
             var cacheKey = new PlanCacheKey(chart, budget, layout, gameRules, settings);
             string keyStr = cacheKey.ToKeyString();
 
-            // Check cached 1.0x structural plan when LockOriginal1x; ALWAYS apply current-call config validation!
-            if (_cache.TryGetValue(keyStr, out var cached))
+            // Check cached 1.0x structural plan when LockOriginal1x; ALWAYS rebind current ChartName & config validation!
+            if (TryGetCachedPlan(keyStr, out var cached))
             {
                 if (Math.Abs(cached.PlaybackSpeed - settings.PlaybackSpeed) < 1e-6)
-                    return AttachConfigIssues(cached, currentConfigIssues);
-                return ProjectSpeedFromCached1x(cached, settings, layout, currentConfigIssues);
+                    return AttachConfigIssuesAndChartName(cached, chart.ChartName, currentConfigIssues);
+                return ProjectSpeedFromCached1x(cached, chart.ChartName, settings, layout, currentConfigIssues);
             }
 
             var expanded = TileToActionExpander.Expand(chart, gameRules);
@@ -147,12 +207,12 @@ namespace AdofaiSimHand.Core.Planner
             var tabubs = PatternAndTabubSegmenter.Segment(expanded.Actions, settings, planningScale);
             var built = SolveJointly(chart, expanded, tabubs, layout, budget, settings, cacheKey, baseConfigIssues, planningScale);
 
-            // Cache clean base plan at planningScale (1.0x for LockOriginal1x); project & attach currentConfigIssues if needed!
-            _cache[keyStr] = built;
+            // Cache clean base plan at planningScale (1.0x for LockOriginal1x); project & rebind ChartName/currentConfigIssues if needed!
+            PutCachedPlan(keyStr, built);
             if (settings.SpeedMode == SpeedPlanningMode.LockOriginal1x && Math.Abs(settings.PlaybackSpeed - 1.0) > 1e-6)
-                return ProjectSpeedFromCached1x(built, settings, layout, currentConfigIssues);
+                return ProjectSpeedFromCached1x(built, chart.ChartName, settings, layout, currentConfigIssues);
 
-            return AttachConfigIssues(built, currentConfigIssues);
+            return AttachConfigIssuesAndChartName(built, chart.ChartName, currentConfigIssues);
         }
 
         private static List<ConfigValidationIssue> ValidateSettingsAndLayout(
@@ -173,15 +233,19 @@ namespace AdofaiSimHand.Core.Planner
             return issues;
         }
 
-        private static FingeringPlan AttachConfigIssues(FingeringPlan plan, IReadOnlyList<ConfigValidationIssue> currentIssues)
+        private static FingeringPlan AttachConfigIssuesAndChartName(
+            FingeringPlan plan,
+            string chartName,
+            IReadOnlyList<ConfigValidationIssue> currentIssues)
         {
-            if (ConfigIssuesEqual(plan.ConfigIssues, currentIssues))
+            bool sameChartName = string.Equals(plan.ChartName, chartName, StringComparison.Ordinal);
+            if (sameChartName && ConfigIssuesEqual(plan.ConfigIssues, currentIssues))
                 return plan;
 
             return new FingeringPlan
             {
                 CacheKey = plan.CacheKey,
-                ChartName = plan.ChartName,
+                ChartName = chartName,
                 LayoutPresetId = plan.LayoutPresetId,
                 PlaybackSpeed = plan.PlaybackSpeed,
                 Hits = plan.Hits,
@@ -225,6 +289,16 @@ namespace AdofaiSimHand.Core.Planner
             public int MinRequiredRight;
         }
 
+        private sealed class UpcomingForcedHit
+        {
+            public int ActionIndex;
+            public double PressTimeSec;
+            public double MinBusyEndSec;
+            public HandSide DesiredHand;
+            public bool HandLocked;
+            public VirtualKeyCode? ForcedKey;
+        }
+
         private static FingeringPlan SolveJointly(
             ChartTimeline chart,
             ExpandedActionStream expanded,
@@ -255,6 +329,9 @@ namespace AdofaiSimHand.Core.Planner
             var reservations = ComputeKeyBudgetReservations(
                 tabubs, layout, budget, settings,
                 nomHoldSec, minHoldSec, maxHoldSec, keyCooldownSec, planningScale);
+            var upcomingForced = BuildUpcomingForcedHits(
+                tabubs, layout, settings, minHoldSec, keyCooldownSec, planningScale);
+            int upcomingForcedCursor = 0;
 
             var rng = settings.EnableHumanJitter ? new Random(settings.JitterSeed) : null;
             double lastNonChordPressSec = double.NegativeInfinity;
@@ -358,11 +435,28 @@ namespace AdofaiSimHand.Core.Planner
                             desiredHand == tab.AssignedHand ? fullAltSeq : fullPrimarySeq,
                             forcedKey, handLocked);
 
+                        if (upcomingForced != null)
+                        {
+                            while (upcomingForcedCursor < upcomingForced.Count &&
+                                   upcomingForced[upcomingForcedCursor].ActionIndex <= act.ActionIndex)
+                            {
+                                upcomingForcedCursor++;
+                            }
+                        }
+
+                        double currentMinReleaseSec = act.IsMandatoryHold
+                            ? Math.Max(pressTimeSec + minHoldSec, act.MandatoryHoldEnd1xSec / planningScale)
+                            : (settings.AllowHoldShorteningForFeasibility ? pressTimeSec + minHoldSec : plannedReleaseSec);
+
                         bool found = TrySelectFeasibleCandidate(
                             candidatePool,
                             layout,
                             budget,
                             reservations,
+                            upcomingForced,
+                            upcomingForcedCursor,
+                            act.IsMandatoryHold,
+                            currentMinReleaseSec,
                             usedDistinctKeys,
                             usedLeftKeys,
                             usedRightKeys,
@@ -733,11 +827,76 @@ namespace AdofaiSimHand.Core.Planner
             return maxOverlap;
         }
 
+        private static List<UpcomingForcedHit> BuildUpcomingForcedHits(
+            List<TabubSegment> tabubs,
+            Key16Layout layout,
+            PlannerSettings settings,
+            double minHoldSec,
+            double keyCooldownSec,
+            double planningScale)
+        {
+            if (settings.TileOverrides == null || settings.TileOverrides.Count == 0)
+                return null;
+
+            List<UpcomingForcedHit> list = null;
+            for (int tIdx = 0; tIdx < tabubs.Count; tIdx++)
+            {
+                var tab = tabubs[tIdx];
+                for (int gi = 0; gi < tab.Groups.Count; gi++)
+                {
+                    var grp = tab.Groups[gi];
+                    double pressSec = grp.TimeSec;
+                    for (int mi = 0; mi < grp.Members.Count; mi++)
+                    {
+                        var act = grp.Members[mi];
+                        var tileOv = FindTileOverride(settings, act.TileIndex);
+                        bool handLocked = tab.HandLockedByOverride || tileOv?.ForceHand != null;
+                        VirtualKeyCode? forcedKey = tileOv?.ForcePhysicalKey;
+                        if (!handLocked && !forcedKey.HasValue)
+                            continue;
+
+                        HandSide desiredHand = tileOv?.ForceHand ?? tab.AssignedHand;
+                        if (forcedKey.HasValue)
+                        {
+                            var forcedSlot = layout.FindSlotByPhysicalKey(forcedKey.Value);
+                            if (forcedSlot != null)
+                            {
+                                if (handLocked && forcedSlot.Hand != desiredHand)
+                                    continue;
+                                desiredHand = forcedSlot.Hand;
+                            }
+                        }
+
+                        double minRelSec = act.IsMandatoryHold
+                            ? Math.Max(pressSec + minHoldSec, act.MandatoryHoldEnd1xSec / planningScale)
+                            : pressSec + minHoldSec;
+
+                        if (list == null) list = new List<UpcomingForcedHit>();
+                        list.Add(new UpcomingForcedHit
+                        {
+                            ActionIndex = act.ActionIndex,
+                            PressTimeSec = pressSec,
+                            MinBusyEndSec = minRelSec + keyCooldownSec,
+                            DesiredHand = desiredHand,
+                            HandLocked = handLocked,
+                            ForcedKey = forcedKey
+                        });
+                    }
+                }
+            }
+
+            return list;
+        }
+
         private static bool TrySelectFeasibleCandidate(
             List<(Key16Slot Slot, bool IsPreferredHand, bool IsPreferredSlot)> candidates,
             Key16Layout layout,
             EffectiveKeyBudget budget,
             KeyBudgetReservations reservations,
+            List<UpcomingForcedHit> upcomingForced,
+            int upcomingForcedStartIdx,
+            bool currentIsMandatoryHold,
+            double currentMinReleaseSec,
             HashSet<VirtualKeyCode> usedDistinctKeys,
             int usedLeftKeys,
             int usedRightKeys,
@@ -759,12 +918,25 @@ namespace AdofaiSimHand.Core.Planner
             out ActuatorId chosenActuator,
             out string resolutionNote)
         {
-            // Pass 1: Strict feasibility with zero hold shortening
-            if (SearchCandidates(false, out chosenSlot, out chosenActuator, out resolutionNote))
+            bool hasUpcomingForced = upcomingForced != null && upcomingForcedStartIdx < upcomingForced.Count;
+
+            if (hasUpcomingForced)
+            {
+                // Pass 1a: Strict feasibility with zero hold shortening, avoiding preemption of upcoming forced hits
+                if (SearchCandidates(false, true, out chosenSlot, out chosenActuator, out resolutionNote))
+                    return true;
+
+                // Pass 1b: Allow shortening earlier ordinary keys while still avoiding preemption of upcoming forced hits
+                if (allowHoldShortening && SearchCandidates(true, true, out chosenSlot, out chosenActuator, out resolutionNote))
+                    return true;
+            }
+
+            // Pass 2a: Strict feasibility with zero hold shortening (fallback if every feasible choice preempts a forced hit)
+            if (SearchCandidates(false, false, out chosenSlot, out chosenActuator, out resolutionNote))
                 return true;
 
-            // Pass 2: If enabled, allow shortening earlier ORDINARY (non-Hold!) keys down to MinHoldMs to free keys/actuators
-            if (allowHoldShortening && SearchCandidates(true, out chosenSlot, out chosenActuator, out resolutionNote))
+            // Pass 2b: If enabled, allow shortening earlier ORDINARY (non-Hold!) keys down to MinHoldMs to free keys/actuators
+            if (allowHoldShortening && SearchCandidates(true, false, out chosenSlot, out chosenActuator, out resolutionNote))
                 return true;
 
             chosenSlot = null;
@@ -772,7 +944,7 @@ namespace AdofaiSimHand.Core.Planner
             resolutionNote = "NoFeasibleCandidate";
             return false;
 
-            bool SearchCandidates(bool permitShortening, out Key16Slot outSlot, out ActuatorId outAct, out string outNote)
+            bool SearchCandidates(bool permitShortening, bool avoidForcedPreemption, out Key16Slot outSlot, out ActuatorId outAct, out string outNote)
             {
                 foreach (var cand in candidates)
                 {
@@ -844,6 +1016,15 @@ namespace AdofaiSimHand.Core.Planner
                             }
                             if (!chordPairOk) continue;
 
+                            if (avoidForcedPreemption && WouldPreemptUpcomingForcedHit(
+                                slot, actuator, pressTimeSec, currentIsMandatoryHold, currentMinReleaseSec,
+                                upcomingForced, upcomingForcedStartIdx,
+                                layout, budget, reservations, usedDistinctKeys, usedLeftKeys, usedRightKeys,
+                                keyHistory, actuatorHistory, keyCooldownSec, actSwitchSec, minHoldSec, allowHoldShortening))
+                            {
+                                continue;
+                            }
+
                             if (keyShortenTargets != null)
                             {
                                 foreach (var kt in keyShortenTargets)
@@ -857,6 +1038,15 @@ namespace AdofaiSimHand.Core.Planner
 
                         if (!CheckActuatorFeasible(actuatorHistory, layout, actuator, slot.SlotIndex, pressTimeSec, actSwitchSec, minHoldSec, permitShortening, out List<ActiveOccupant> actShortenTargets, out string pairNote))
                             continue;
+
+                        if (avoidForcedPreemption && WouldPreemptUpcomingForcedHit(
+                            slot, actuator, pressTimeSec, currentIsMandatoryHold, currentMinReleaseSec,
+                            upcomingForced, upcomingForcedStartIdx,
+                            layout, budget, reservations, usedDistinctKeys, usedLeftKeys, usedRightKeys,
+                            keyHistory, actuatorHistory, keyCooldownSec, actSwitchSec, minHoldSec, allowHoldShortening))
+                        {
+                            continue;
+                        }
 
                         // Commit any required ordinary-key shortening
                         bool shortenedAny = false;
@@ -895,6 +1085,321 @@ namespace AdofaiSimHand.Core.Planner
                 outNote = "";
                 return false;
             }
+        }
+
+        private static bool WouldPreemptUpcomingForcedHit(
+            Key16Slot candidateSlot,
+            ActuatorId candidateActuator,
+            double pressTimeSec,
+            bool currentIsMandatoryHold,
+            double currentMinReleaseSec,
+            List<UpcomingForcedHit> upcomingForced,
+            int upcomingStartIdx,
+            Key16Layout layout,
+            EffectiveKeyBudget budget,
+            KeyBudgetReservations reservations,
+            HashSet<VirtualKeyCode> usedDistinctKeys,
+            int usedLeftKeys,
+            int usedRightKeys,
+            Dictionary<VirtualKeyCode, List<ActiveOccupant>> keyHistory,
+            Dictionary<ActuatorId, List<ActiveOccupant>> actuatorHistory,
+            double keyCooldownSec,
+            double actSwitchSec,
+            double minHoldSec,
+            bool allowHoldShortening)
+        {
+            double minKeyBusyEndSec = currentMinReleaseSec + keyCooldownSec;
+            double minActBusyEndSec = currentMinReleaseSec + actSwitchSec;
+            double candidateHorizonSec = Math.Max(minKeyBusyEndSec, minActBusyEndSec);
+
+            bool consumesNewBudgetKey = !usedDistinctKeys.Contains(candidateSlot.PhysicalKey);
+            double maxScanHorizonSec = candidateHorizonSec;
+            if (consumesNewBudgetKey && budget.TotalDistinctKeyLimit < 16)
+            {
+                // If taking a new key consumes tight total budget while an opposite-hand key is currently held/cooling,
+                // extend the scan through that opposite-hand occupant's minimum busy end so we never starve its upcoming forced hit.
+                HandSide otherHand = PatternAndTabubSegmenter.Opposite(candidateSlot.Hand);
+                foreach (int sIdx in budget.AllowedSlotIndices)
+                {
+                    if (sIdx < 0 || sIdx >= layout.Slots.Length) continue;
+                    var s = layout.Slots[sIdx];
+                    if (s.Hand != otherHand || !usedDistinctKeys.Contains(s.PhysicalKey)) continue;
+                    if (!keyHistory.TryGetValue(s.PhysicalKey, out var occs)) continue;
+                    for (int oi = occs.Count - 1; oi >= 0; oi--)
+                    {
+                        var occ = occs[oi];
+                        double occMinRel = (occ.IsMandatoryHold || !allowHoldShortening)
+                            ? occ.ReleaseTimeSec
+                            : Math.Min(occ.ReleaseTimeSec, occ.PressTimeSec + minHoldSec);
+                        double occBusyEnd = occMinRel + keyCooldownSec;
+                        if (occBusyEnd > maxScanHorizonSec)
+                            maxScanHorizonSec = occBusyEnd;
+                    }
+                }
+            }
+
+            for (int uIdx = upcomingStartIdx; uIdx < upcomingForced.Count; uIdx++)
+            {
+                var u = upcomingForced[uIdx];
+                if (u.PressTimeSec >= maxScanHorizonSec - 1e-6)
+                    break;
+
+                bool withinCandidateHorizon = u.PressTimeSec < candidateHorizonSec - 1e-6;
+
+                // 1) Direct ForcePhysicalKey preemption
+                if (u.ForcedKey.HasValue && withinCandidateHorizon)
+                {
+                    if (u.ForcedKey.Value == candidateSlot.PhysicalKey && u.PressTimeSec < minKeyBusyEndSec - 1e-6)
+                        return true;
+
+                    var forcedSlot = layout.FindSlotByPhysicalKey(u.ForcedKey.Value);
+                    if (forcedSlot != null && u.PressTimeSec < minActBusyEndSec - 1e-6)
+                    {
+                        bool anyActFree = false;
+                        foreach (var actCand in forcedSlot.GetEffectiveCandidates())
+                        {
+                            if (IsCandidateActuatorFreeAtFuture(
+                                actCand, forcedSlot.SlotIndex, u.PressTimeSec,
+                                candidateSlot, candidateActuator, pressTimeSec, currentIsMandatoryHold, minActBusyEndSec,
+                                layout, actuatorHistory, actSwitchSec, minHoldSec, allowHoldShortening))
+                            {
+                                anyActFree = true;
+                                break;
+                            }
+                        }
+                        if (!anyActFree)
+                            return true;
+                    }
+                    continue;
+                }
+
+                // 2) Forced-hand capacity preemption (same-hand cooldown/actuator exhaustion OR tight-budget starvation)
+                if (!u.HandLocked)
+                    continue;
+                if (u.DesiredHand == candidateSlot.Hand && !withinCandidateHorizon)
+                    continue;
+                if (u.DesiredHand != candidateSlot.Hand && !consumesNewBudgetKey)
+                    continue;
+
+                HandSide targetHand = u.DesiredHand;
+
+                // Count forced hits on targetHand whose minimum busy intervals overlap u.PressTimeSec (including u itself)
+                int demandAtU = 0;
+                for (int vIdx = upcomingStartIdx; vIdx < upcomingForced.Count; vIdx++)
+                {
+                    var v = upcomingForced[vIdx];
+                    if (v.PressTimeSec > u.PressTimeSec + 1e-6)
+                        break;
+                    if (v.DesiredHand == targetHand && v.MinBusyEndSec > u.PressTimeSec + 1e-6)
+                        demandAtU++;
+                }
+                if (demandAtU <= 0) continue;
+
+                int availableOnHand = CountAvailableKeysOnHandAfterCandidate(
+                    targetHand, u.PressTimeSec,
+                    candidateSlot, candidateActuator, pressTimeSec, currentIsMandatoryHold, minKeyBusyEndSec, minActBusyEndSec,
+                    layout, budget, reservations, usedDistinctKeys, usedLeftKeys, usedRightKeys,
+                    keyHistory, actuatorHistory, keyCooldownSec, actSwitchSec, minHoldSec, allowHoldShortening);
+
+                if (availableOnHand < demandAtU)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static int CountAvailableKeysOnHandAfterCandidate(
+            HandSide targetHand,
+            double futureTimeSec,
+            Key16Slot candidateSlot,
+            ActuatorId candidateActuator,
+            double candidatePressSec,
+            bool candidateIsMandatoryHold,
+            double candidateMinKeyBusyEndSec,
+            double candidateMinActBusyEndSec,
+            Key16Layout layout,
+            EffectiveKeyBudget budget,
+            KeyBudgetReservations reservations,
+            HashSet<VirtualKeyCode> usedDistinctKeys,
+            int usedLeftKeys,
+            int usedRightKeys,
+            Dictionary<VirtualKeyCode, List<ActiveOccupant>> keyHistory,
+            Dictionary<ActuatorId, List<ActiveOccupant>> actuatorHistory,
+            double keyCooldownSec,
+            double actSwitchSec,
+            double minHoldSec,
+            bool allowHoldShortening)
+        {
+            bool candidateIsNew = !usedDistinctKeys.Contains(candidateSlot.PhysicalKey);
+            int usedCountAfter = usedDistinctKeys.Count + (candidateIsNew ? 1 : 0);
+            int remTotalBudgetAfter = Math.Max(0, budget.TotalDistinctKeyLimit - usedCountAfter);
+
+            // Subtract remaining slots reserved for the opposite hand so we don't double-count budget across hands
+            int reservedForOppositeHand = 0;
+            if (reservations != null)
+            {
+                HandSide oppositeHand = PatternAndTabubSegmenter.Opposite(targetHand);
+                var oppForcedSet = oppositeHand == HandSide.Left ? reservations.ForcedLeftKeys : reservations.ForcedRightKeys;
+                int oppMinReq = oppositeHand == HandSide.Left ? reservations.MinRequiredLeft : reservations.MinRequiredRight;
+                int oppUsedAfter = (oppositeHand == HandSide.Left ? usedLeftKeys : usedRightKeys)
+                    + (candidateIsNew && candidateSlot.Hand == oppositeHand ? 1 : 0);
+
+                int unusedForcedOpp = 0;
+                foreach (var fk in oppForcedSet)
+                {
+                    if (fk != candidateSlot.PhysicalKey && !usedDistinctKeys.Contains(fk))
+                        unusedForcedOpp++;
+                }
+                int extraOpp = Math.Max(0, oppMinReq - (oppUsedAfter + unusedForcedOpp));
+                reservedForOppositeHand = unusedForcedOpp + extraOpp;
+            }
+
+            int remBudgetForTargetHand = Math.Max(0, remTotalBudgetAfter - reservedForOppositeHand);
+            int alreadyUsedFree = 0;
+            int unusedFeasible = 0;
+
+            foreach (int slotIdx in budget.AllowedSlotIndices)
+            {
+                if (slotIdx < 0 || slotIdx >= layout.Slots.Length) continue;
+                var s = layout.Slots[slotIdx];
+                if (s.Hand != targetHand) continue;
+
+                bool isUsedAfter = usedDistinctKeys.Contains(s.PhysicalKey) || s.PhysicalKey == candidateSlot.PhysicalKey;
+
+                // Key feasibility at futureTimeSec (including candidateSlot's own busy interval!)
+                if (s.PhysicalKey == candidateSlot.PhysicalKey && futureTimeSec < candidateMinKeyBusyEndSec - 1e-6)
+                    continue;
+                if (!IsKeyFeasibleReadOnly(keyHistory, s.PhysicalKey, futureTimeSec, keyCooldownSec, minHoldSec, allowHoldShortening))
+                    continue;
+
+                // Actuator feasibility at futureTimeSec (including candidateActuator's own busy interval!)
+                bool hasFreeActuator = false;
+                foreach (var actCand in s.GetEffectiveCandidates())
+                {
+                    if (IsCandidateActuatorFreeAtFuture(
+                        actCand, s.SlotIndex, futureTimeSec,
+                        candidateSlot, candidateActuator, candidatePressSec, candidateIsMandatoryHold, candidateMinActBusyEndSec,
+                        layout, actuatorHistory, actSwitchSec, minHoldSec, allowHoldShortening))
+                    {
+                        hasFreeActuator = true;
+                        break;
+                    }
+                }
+                if (!hasFreeActuator)
+                    continue;
+
+                if (isUsedAfter) alreadyUsedFree++;
+                else unusedFeasible++;
+            }
+
+            return alreadyUsedFree + Math.Min(remBudgetForTargetHand, unusedFeasible);
+        }
+
+        private static bool IsCandidateActuatorFreeAtFuture(
+            ActuatorId actuator,
+            int targetSlotIndex,
+            double futureTimeSec,
+            Key16Slot candidateSlot,
+            ActuatorId candidateActuator,
+            double candidatePressSec,
+            bool candidateIsMandatoryHold,
+            double candidateMinActBusyEndSec,
+            Key16Layout layout,
+            Dictionary<ActuatorId, List<ActiveOccupant>> actuatorHistory,
+            double actSwitchSec,
+            double minHoldSec,
+            bool allowHoldShortening)
+        {
+            if (actuator == candidateActuator && futureTimeSec < candidateMinActBusyEndSec - 1e-6)
+            {
+                bool pairedWithCandidate = false;
+                if (candidateSlot.SlotIndex != targetSlotIndex)
+                {
+                    foreach (var rule in layout.AllowedActuatorPairs)
+                    {
+                        if (candidateIsMandatoryHold && rule.Kind == ActuatorPairKind.RollSlide)
+                            continue;
+                        if (rule.Matches(actuator, candidateSlot.SlotIndex, targetSlotIndex) &&
+                            (futureTimeSec - candidatePressSec) * 1000.0 >= rule.MinTransitionMs - 1e-4)
+                        {
+                            pairedWithCandidate = true;
+                            break;
+                        }
+                    }
+                }
+                if (!pairedWithCandidate)
+                    return false;
+            }
+
+            return IsActuatorFeasibleReadOnly(actuatorHistory, layout, actuator, targetSlotIndex, futureTimeSec, actSwitchSec, minHoldSec, allowHoldShortening);
+        }
+
+        private static bool IsKeyFeasibleReadOnly(
+            Dictionary<VirtualKeyCode, List<ActiveOccupant>> keyHistory,
+            VirtualKeyCode key,
+            double pressTimeSec,
+            double keyCooldownSec,
+            double minHoldSec,
+            bool permitShortening)
+        {
+            if (!keyHistory.TryGetValue(key, out var list) || list.Count == 0)
+                return true;
+
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                var occ = list[i];
+                if (pressTimeSec >= occ.ReleaseTimeSec + keyCooldownSec - 1e-6)
+                    continue;
+                if (occ.IsMandatoryHold || !permitShortening)
+                    return false;
+                if (pressTimeSec - keyCooldownSec < occ.PressTimeSec + minHoldSec - 1e-6)
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsActuatorFeasibleReadOnly(
+            Dictionary<ActuatorId, List<ActiveOccupant>> actuatorHistory,
+            Key16Layout layout,
+            ActuatorId actuator,
+            int targetSlotIndex,
+            double pressTimeSec,
+            double actSwitchSec,
+            double minHoldSec,
+            bool permitShortening)
+        {
+            if (!actuatorHistory.TryGetValue(actuator, out var list) || list.Count == 0)
+                return true;
+
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                var occ = list[i];
+                if (pressTimeSec >= occ.ReleaseTimeSec + actSwitchSec - 1e-6)
+                    continue;
+
+                bool pairedOk = false;
+                if (occ.SlotIndex != targetSlotIndex)
+                {
+                    foreach (var rule in layout.AllowedActuatorPairs)
+                    {
+                        if (occ.IsMandatoryHold && rule.Kind == ActuatorPairKind.RollSlide)
+                            continue;
+                        if (rule.Matches(actuator, occ.SlotIndex, targetSlotIndex) &&
+                            (pressTimeSec - occ.PressTimeSec) * 1000.0 >= rule.MinTransitionMs - 1e-4)
+                        {
+                            pairedOk = true;
+                            break;
+                        }
+                    }
+                }
+                if (pairedOk) continue;
+
+                if (occ.IsMandatoryHold || !permitShortening)
+                    return false;
+                if (pressTimeSec - actSwitchSec < occ.PressTimeSec + minHoldSec - 1e-6)
+                    return false;
+            }
+            return true;
         }
 
         private static bool CheckKeyFeasible(
@@ -1298,6 +1803,7 @@ namespace AdofaiSimHand.Core.Planner
         /// </summary>
         private static FingeringPlan ProjectSpeedFromCached1x(
             FingeringPlan base1x,
+            string chartName,
             PlannerSettings settings,
             Key16Layout layout,
             IReadOnlyList<ConfigValidationIssue> currentConfigIssues)
@@ -1473,7 +1979,7 @@ namespace AdofaiSimHand.Core.Planner
             return new FingeringPlan
             {
                 CacheKey = base1x.CacheKey,
-                ChartName = base1x.ChartName,
+                ChartName = chartName,
                 LayoutPresetId = base1x.LayoutPresetId,
                 PlaybackSpeed = speed,
                 Hits = projectedHits,

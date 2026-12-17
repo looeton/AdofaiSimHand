@@ -38,6 +38,7 @@ namespace AdofaiSimHand.Mod.Runtime
         private List<TileOverrideRule> _currentChartOverrides = new List<TileOverrideRule>();
         private scrController _trackedController;
         private string _activeWarning;
+        private string _overrideLoadWarning;
         private bool _isPlayingLevel;
         private bool _wasPaused;
         private bool _wasInsideHoldCheckpoint;
@@ -222,6 +223,7 @@ namespace AdofaiSimHand.Mod.Runtime
         public List<TileOverrideRule> CurrentChartOverrides => _currentChartOverrides;
         public JipperResourcePackAdapter JrpAdapter => _jrpAdapter;
         public string ActiveWarning => _activeWarning;
+        public string OverrideLoadWarning => _overrideLoadWarning;
 
         public void Initialize(Harmony harmony)
         {
@@ -328,7 +330,7 @@ namespace AdofaiSimHand.Mod.Runtime
             }
             _currentContext = ctx;
             string legacyFp = ChartTimeline.ComputeLegacyV1Fingerprint(ctx.Timeline.Tiles, ctx.Timeline.BaseBpm);
-            _currentChartOverrides = ModSettings.LoadChartOverrides(Main.ModDir, ctx.Timeline.ChartFingerprint, legacyFp);
+            _currentChartOverrides = ModSettings.LoadChartOverrides(Main.ModDir, ctx.Timeline.ChartFingerprint, legacyFp, out _overrideLoadWarning);
 
             var plannerSettings = Main.Settings.BuildPlannerSettings(ctx.CurrentPlaybackSpeed, _currentChartOverrides);
             try
@@ -1094,6 +1096,11 @@ namespace AdofaiSimHand.Mod.Runtime
             if (_currentPlan != null && _currentPlan.UnsupportedSegments.Count > 0)
             {
                 _activeWarning = $"含 {_currentPlan.UnsupportedSegments.Count} 段自由拍（FreeRoam），入段时请手动操作。";
+                return;
+            }
+            if (!string.IsNullOrEmpty(_overrideLoadWarning))
+            {
+                _activeWarning = _overrideLoadWarning;
                 return;
             }
             _activeWarning = "";
