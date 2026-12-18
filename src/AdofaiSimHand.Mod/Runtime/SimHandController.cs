@@ -51,6 +51,7 @@ namespace AdofaiSimHand.Mod.Runtime
         private const int MaxStuckReleaseAutoRetries = 5;
         private double _lastRawProjectedClock = double.NaN;
         private double _lastStepClock = double.NaN;
+        private double _lastSafeInternalTime1xSec = double.NegativeInfinity;
         private readonly List<PendingHoldRelease> _pendingMandatoryHoldReleases = new List<PendingHoldRelease>(8);
         private readonly List<VirtualKeyCode> _coachFrameDownKeys = new List<VirtualKeyCode>(8);
         private readonly List<int> _coachFrameDownSlots = new List<int>(8);
@@ -77,13 +78,17 @@ namespace AdofaiSimHand.Mod.Runtime
             return 0.995;
         }
 
-        private static bool ShouldDeferMandatoryHoldRelease(scrController ctrl, int holdTileIndex, double targetRelease1xSec, double planetSong1x)
+        private static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
+
+        private static bool ShouldDeferMandatoryHoldRelease(scrController ctrl, int holdTileIndex, double chartHoldEnd1xSec, double planetSong1x)
         {
+            if (!IsFinite(planetSong1x) || !IsFinite(chartHoldEnd1xSec))
+                return false;
             var currF = ctrl?.currFloor;
             if (currF == null || currF.seqID != holdTileIndex || currF.holdLength < 0)
                 return false;
-            // Safety timeout: never hang forever past +25ms if holdCompletion stalls
-            if (planetSong1x >= targetRelease1xSec + 0.025)
+            // Safety timeout: never hang forever past +25ms after true chart hold tail if holdCompletion stalls
+            if (planetSong1x >= chartHoldEnd1xSec + 0.025)
                 return false;
             double reqMargin = GetRequiredHoldMargin(ctrl);
             double threshold = Math.Min(0.9995, reqMargin + 0.0005);
@@ -102,6 +107,7 @@ namespace AdofaiSimHand.Mod.Runtime
         {
             public VirtualKeyCode PhysicalKey;
             public double TargetTime1xSec;
+            public double ChartHoldEnd1xSec;
             public double PlannedTimeSec;
             public int SlotIndex;
             public int TileIndex;
@@ -165,6 +171,7 @@ namespace AdofaiSimHand.Mod.Runtime
         {
             _lastRawProjectedClock = double.NaN;
             _lastStepClock = double.NaN;
+            _lastSafeInternalTime1xSec = double.NegativeInfinity;
             _pendingMandatoryHoldReleases.Clear();
         }
 
@@ -254,6 +261,9 @@ namespace AdofaiSimHand.Mod.Runtime
             var requested = Main.Settings.RunMode;
             if (requested == SimHandRunMode.Off || requested == SimHandRunMode.CoachOverlayOnly)
                 return requested;
+
+            if (Main.Settings.HasConfigErrors)
+                return SimHandRunMode.CoachOverlayOnly;
 
             if (_wasInsideHoldCheckpoint)
                 return SimHandRunMode.CoachOverlayOnly;
@@ -356,7 +366,8 @@ namespace AdofaiSimHand.Mod.Runtime
 
             int startSeq = GetNextHitTileSeq(ADOBase.controller);
             double nowProj = LiveChartExtractor.GetCurrentProjectedClockSec(ctx.CurrentPlaybackSpeed);
-            var seek = _scheduler.LoadPlan(_currentPlan, startSeq, nowProj);
+            double? safeNowProj = IsFinite(nowProj) ? nowProj : (double?)null;
+            var seek = _scheduler.LoadPlan(_currentPlan, startSeq, safeNowProj);
             _wasInsideHoldCheckpoint = seek.CheckpointInsideActiveHold;
             if (_wasInsideHoldCheckpoint)
             {
@@ -405,6 +416,7 @@ namespace AdofaiSimHand.Mod.Runtime
             }
 
             _currentChartOverrides = safeRules;
+            _overrideLoadWarning = null;
             InvalidateAndRebuildPlan(forceReplan: false);
 
             if (!trialPlan.CanAutoExecute)
@@ -608,33 +620,40 @@ namespace AdofaiSimHand.Mod.Runtime
 
             if (_isPlayingLevel && inPlayerControl && !paused && cond.hasSongStarted && _currentPlan != null)
             {
-                // Check if playback speed changed dynamically (including small 0.99f / 1.01f practice-speed steps!)
-                if (Math.Abs(speed - _currentPlan.PlaybackSpeed) > 1e-4)
+                if (!IsFinite(speed) || speed <= 0.05 || !IsFinite(projectedClock))
                 {
-                    InvalidateAndRebuildPlan(forceReplan: false);
-                    mode = GetEffectiveMode();
-                }
-
-                if (_currentPlan == null)
-                {
-                    SafeInternalDriver.SetActive(false);
-                }
-                else if (mode == SimHandRunMode.CoachOverlayOnly)
-                {
-                    SafeInternalDriver.SetActive(false);
-                    _coachMatcher.ObserveTimelineClock(projectedClock);
-                    PollRealPlayerKeysForCoach(projectedClock);
-                }
-                else if (mode == SimHandRunMode.SafeInternal || mode == SimHandRunMode.HardwareSendInput)
-                {
-                    // Auto-demo primarily runs inside scrController.UpdateInput Prefix for same-frame zero-latency consumption;
-                    // fallback here only if UpdateInput did not run yet this frame.
-                    if (_lastAutoStepFrame != Time.frameCount)
-                        StepAutoDemo(mode, projectedClock);
+                    HaltForNonFiniteRuntime("Update", speed, projectedClock);
                 }
                 else
                 {
-                    SafeInternalDriver.SetActive(false);
+                    // Check if playback speed changed dynamically (including small 0.99f / 1.01f practice-speed steps!)
+                    if (Math.Abs(speed - _currentPlan.PlaybackSpeed) > 1e-4)
+                    {
+                        InvalidateAndRebuildPlan(forceReplan: false);
+                        mode = GetEffectiveMode();
+                    }
+
+                    if (_currentPlan == null)
+                    {
+                        SafeInternalDriver.SetActive(false);
+                    }
+                    else if (mode == SimHandRunMode.CoachOverlayOnly)
+                    {
+                        SafeInternalDriver.SetActive(false);
+                        _coachMatcher.ObserveTimelineClock(projectedClock);
+                        PollRealPlayerKeysForCoach(projectedClock);
+                    }
+                    else if (mode == SimHandRunMode.SafeInternal || mode == SimHandRunMode.HardwareSendInput)
+                    {
+                        // Auto-demo primarily runs inside scrController.UpdateInput Prefix for same-frame zero-latency consumption;
+                        // fallback here only if UpdateInput did not run yet this frame.
+                        if (_lastAutoStepFrame != Time.frameCount)
+                            StepAutoDemo(mode, projectedClock);
+                    }
+                    else
+                    {
+                        SafeInternalDriver.SetActive(false);
+                    }
                 }
             }
             else
@@ -643,7 +662,8 @@ namespace AdofaiSimHand.Mod.Runtime
             }
 
             int curSeq = GetCurrentStandingSeq(ctrl);
-            _hud?.UpdateHudFrame(Main.Settings, mode, projectedClock, curSeq, _currentPlan, _scheduler, _coachMatcher, _activeWarning);
+            double hudClock = IsFinite(projectedClock) ? projectedClock : 0.0;
+            _hud?.UpdateHudFrame(Main.Settings, mode, hudClock, curSeq, _currentPlan, _scheduler, _coachMatcher, _activeWarning);
         }
 
         internal void OnBeforeControllerUpdateInput()
@@ -672,6 +692,11 @@ namespace AdofaiSimHand.Mod.Runtime
 
             SafeInternalDriver.BeginFrame();
             double speed = LiveChartExtractor.GetCurrentPlaybackSpeed();
+            if (!IsFinite(speed) || speed <= 0.05)
+            {
+                HaltForNonFiniteRuntime("UpdateInputSpeed", speed, double.NaN);
+                return;
+            }
             if (Math.Abs(speed - _currentPlan.PlaybackSpeed) > 1e-4)
             {
                 InvalidateAndRebuildPlan(forceReplan: false);
@@ -689,12 +714,39 @@ namespace AdofaiSimHand.Mod.Runtime
             }
 
             double projectedClock = LiveChartExtractor.GetCurrentProjectedClockSec(speed);
+            if (!IsFinite(projectedClock))
+            {
+                HaltForNonFiniteRuntime("UpdateInputClock", speed, projectedClock);
+                return;
+            }
             StepAutoDemo(mode, projectedClock);
+        }
+
+        private void HaltForNonFiniteRuntime(string source, double speed, double projectedClock)
+        {
+            ReleaseAllRuntimeInputs(0.0, invalidateScheduler: true);
+            SafeInternalDriver.SetActive(false);
+            _sendInputDriver.DisarmForPause();
+            _activeWarning = "检测到非有限倍速或运行时钟（NaN/Infinity），已停止自动执行并释放全部按键。";
+            AppendTimingEvent($"[NONFINITE:{source}] Speed={speed} ProjClock={projectedClock} -> halted & released all keys");
         }
 
         private void StepAutoDemo(SimHandRunMode mode, double projectedClock)
         {
             _lastAutoStepFrame = Time.frameCount;
+            if (!IsFinite(projectedClock))
+            {
+                HaltForNonFiniteRuntime("StepAutoDemo", _currentPlan?.PlaybackSpeed ?? double.NaN, projectedClock);
+                return;
+            }
+            if (Main.Settings.HasConfigErrors || !IsFinite(Main.Settings.MaxLateDispatchMs) || Main.Settings.MaxLateDispatchMs < 0.0)
+            {
+                ReleaseAllRuntimeInputs(projectedClock, invalidateScheduler: true);
+                SafeInternalDriver.SetActive(false);
+                _sendInputDriver.DisarmForPause();
+                UpdateWarningMessage();
+                return;
+            }
             if (_currentPlan == null || !_currentPlan.CanAutoExecute)
             {
                 SafeInternalDriver.SetActive(false);
@@ -745,16 +797,18 @@ namespace AdofaiSimHand.Mod.Runtime
             }
             _lastRawProjectedClock = projectedClock;
 
+            double rawDt = Time.unscaledDeltaTime;
+            double safeDt = (IsFinite(rawDt) && rawDt >= 0.0) ? rawDt : 0.0;
             double leadSec = (useSafeInternal && asyncActive)
                 ? 0.0
-                : Math.Min(0.010, 0.5 * Time.unscaledDeltaTime);
+                : Math.Min(0.010, 0.5 * safeDt);
             double rawStepClock = projectedClock + leadSec;
             double stepClock = double.IsNaN(_lastStepClock) ? rawStepClock : Math.Max(_lastStepClock, rawStepClock);
             _lastStepClock = stepClock;
             double effectiveLeadMs = Math.Max(0.0, (stepClock - projectedClock) * 1000.0);
 
             var sendItems = !useSafeInternal ? new List<PendingSendInputItem>(8) : null;
-            float minFlashSec = (float)(Main.Settings.MinVisualFlashMs / 1000.0);
+            float minFlashSec = GetSafeMinFlashSec();
 
             // Flush any mandatory hold releases that waited 1 frame for scrPlanet.Update() to update currFloor.holdCompletion >= _holdMargin!
             if (_pendingMandatoryHoldReleases.Count > 0)
@@ -766,14 +820,15 @@ namespace AdofaiSimHand.Mod.Runtime
                 for (int i = _pendingMandatoryHoldReleases.Count - 1; i >= 0; i--)
                 {
                     var pr = _pendingMandatoryHoldReleases[i];
-                    if (!ShouldDeferMandatoryHoldRelease(ctrl, pr.TileIndex, pr.TargetTime1xSec, planetSong1x))
+                    if (!ShouldDeferMandatoryHoldRelease(ctrl, pr.TileIndex, pr.ChartHoldEnd1xSec, planetSong1x))
                     {
                         _pendingMandatoryHoldReleases.RemoveAt(i);
                         float compVal = currF != null ? currF.holdCompletion : -1f;
                         if (useSafeInternal)
                         {
-                            DispatchSafeInternalRelease(pr.PhysicalKey, pr.TargetTime1xSec, pr.PlannedTimeSec, projectedClock, pr.SlotIndex, minFlashSec);
-                            AppendTimingEvent($"[HOLD-UP] Tile#{pr.TileIndex} Key={pr.KeyLabel} Plan1x={pr.TargetTime1xSec * 1000:F2}ms PlanetSong1x={planetSong1x * 1000:F2}ms Comp={compVal:F3}");
+                            double emit1x = Math.Max(pr.TargetTime1xSec, _lastSafeInternalTime1xSec);
+                            DispatchSafeInternalRelease(pr.PhysicalKey, emit1x, pr.PlannedTimeSec, projectedClock, pr.SlotIndex, minFlashSec);
+                            AppendTimingEvent($"[HOLD-UP] Tile#{pr.TileIndex} Key={pr.KeyLabel} Plan1x={emit1x * 1000:F2}ms Tail1x={pr.ChartHoldEnd1xSec * 1000:F2}ms PlanetSong1x={planetSong1x * 1000:F2}ms Comp={compVal:F3}");
                         }
                         else
                         {
@@ -825,7 +880,8 @@ namespace AdofaiSimHand.Mod.Runtime
                             _pendingMandatoryHoldReleases.RemoveAt(i);
                             if (useSafeInternal)
                             {
-                                DispatchSafeInternalRelease(pr.PhysicalKey, pr.TargetTime1xSec, pr.PlannedTimeSec, projectedClock, pr.SlotIndex, minFlashSec);
+                                double emit1x = Math.Min(ev.SourceEvent.TargetTime1xSec, Math.Max(pr.TargetTime1xSec, _lastSafeInternalTime1xSec));
+                                DispatchSafeInternalRelease(pr.PhysicalKey, emit1x, pr.PlannedTimeSec, projectedClock, pr.SlotIndex, minFlashSec);
                             }
                             else
                             {
@@ -852,12 +908,14 @@ namespace AdofaiSimHand.Mod.Runtime
                 if (!pressed && ev.SourceEvent.IsMandatoryHold)
                 {
                     double planetSong1x = ADOBase.conductor != null ? ADOBase.conductor.songposition_minusi : LiveChartExtractor.GetLiveSongPosition1xSec();
-                    if (ShouldDeferMandatoryHoldRelease(ADOBase.controller, ev.SourceEvent.TileIndex, ev.SourceEvent.TargetTime1xSec, planetSong1x))
+                    double chartHoldEnd1x = ev.SourceEvent.ChartHoldEnd1xSec ?? ev.SourceEvent.TargetTime1xSec;
+                    if (ShouldDeferMandatoryHoldRelease(ADOBase.controller, ev.SourceEvent.TileIndex, chartHoldEnd1x, planetSong1x))
                     {
                         _pendingMandatoryHoldReleases.Add(new PendingHoldRelease
                         {
                             PhysicalKey = vk,
                             TargetTime1xSec = ev.SourceEvent.TargetTime1xSec,
+                            ChartHoldEnd1xSec = chartHoldEnd1x,
                             PlannedTimeSec = ev.PlannedTimeSec,
                             SlotIndex = ev.SourceEvent.SlotIndex,
                             TileIndex = ev.SourceEvent.TileIndex,
@@ -873,7 +931,10 @@ namespace AdofaiSimHand.Mod.Runtime
                 {
                     if (pressed)
                     {
-                        SafeInternalDriver.EmitPress(vk, ev.SourceEvent.TargetTime1xSec, ev.PlannedTimeSec, projectedClock);
+                        double emit1x = ev.SourceEvent.TargetTime1xSec;
+                        SafeInternalDriver.EmitPress(vk, emit1x, ev.PlannedTimeSec, projectedClock);
+                        if (IsFinite(emit1x) && emit1x > _lastSafeInternalTime1xSec)
+                            _lastSafeInternalTime1xSec = emit1x;
                         _coachMatcher.RecordSimulatedPress();
                         _hud?.NotifyKeyEdge(ev.SourceEvent.SlotIndex, true, minFlashSec, Main.Settings.EnableHudRain);
                         if (Main.Settings.EnableJipperResourcePackBridge)
@@ -970,9 +1031,19 @@ namespace AdofaiSimHand.Mod.Runtime
             }
         }
 
+        private float GetSafeMinFlashSec()
+        {
+            double flashMs = (Main.Settings != null && IsFinite(Main.Settings.MinVisualFlashMs) && Main.Settings.MinVisualFlashMs >= 0.0)
+                ? Math.Min(Main.Settings.MinVisualFlashMs, 500.0)
+                : 45.0;
+            return (float)(flashMs / 1000.0);
+        }
+
         private void DispatchSafeInternalRelease(VirtualKeyCode vk, double targetTime1xSec, double plannedTimeSec, double projectedClock, int slotIndex, float minFlashSec)
         {
             SafeInternalDriver.EmitRelease(vk, targetTime1xSec, plannedTimeSec, projectedClock);
+            if (IsFinite(targetTime1xSec) && targetTime1xSec > _lastSafeInternalTime1xSec)
+                _lastSafeInternalTime1xSec = targetTime1xSec;
             _hud?.NotifyKeyEdge(slotIndex, false, minFlashSec, Main.Settings.EnableHudRain);
             if (Main.Settings.EnableJipperResourcePackBridge)
             {
@@ -985,8 +1056,8 @@ namespace AdofaiSimHand.Mod.Runtime
 
         private void PollRealPlayerKeysForCoach(double projectedClock)
         {
-            if (_activeLayout == null) return;
-            float minFlashSec = (float)(Main.Settings.MinVisualFlashMs / 1000.0);
+            if (_activeLayout == null || !IsFinite(projectedClock)) return;
+            float minFlashSec = GetSafeMinFlashSec();
 
             _coachFrameDownKeys.Clear();
             _coachFrameDownSlots.Clear();
@@ -1083,6 +1154,12 @@ namespace AdofaiSimHand.Mod.Runtime
 
         private void UpdateWarningMessage()
         {
+            if (Main.Settings != null && Main.Settings.HasConfigErrors)
+            {
+                var firstErr = Main.Settings.ValidateModSettings().Find(i => i.IsError);
+                _activeWarning = $"配置存在异常数值（已禁止自动执行，仅保留提示）：{firstErr?.Message ?? "请检查 settings.json"}";
+                return;
+            }
             if (_wasInsideHoldCheckpoint)
             {
                 _activeWarning = "检查点位于长按中途（未验证自动续按）：已安全保持纯提示模式。";
@@ -1093,9 +1170,28 @@ namespace AdofaiSimHand.Mod.Runtime
                 _activeWarning = $"存在 {_currentPlan.Diagnostics.Count} 处物理不可解冲突（已禁止自动执行，详见导出诊断表）。";
                 return;
             }
+            if (_currentPlan != null && !_currentPlan.CanAutoExecute)
+            {
+                string firstMsg = "存在配置错误";
+                for (int i = 0; i < _currentPlan.ConfigIssues.Count; i++)
+                {
+                    if (_currentPlan.ConfigIssues[i].IsError)
+                    {
+                        firstMsg = _currentPlan.ConfigIssues[i].Message;
+                        break;
+                    }
+                }
+                _activeWarning = $"计划配置校验未通过（已禁止自动执行）：{firstMsg}";
+                return;
+            }
             if (_currentPlan != null && _currentPlan.UnsupportedSegments.Count > 0)
             {
                 _activeWarning = $"含 {_currentPlan.UnsupportedSegments.Count} 段自由拍（FreeRoam），入段时请手动操作。";
+                return;
+            }
+            if (Main.Settings != null && !string.IsNullOrEmpty(Main.Settings.LoadWarning))
+            {
+                _activeWarning = Main.Settings.LoadWarning;
                 return;
             }
             if (!string.IsNullOrEmpty(_overrideLoadWarning))
@@ -1109,7 +1205,9 @@ namespace AdofaiSimHand.Mod.Runtime
         private double GetSafeProjectedClock()
         {
             double sp = LiveChartExtractor.GetCurrentPlaybackSpeed();
-            return LiveChartExtractor.GetCurrentProjectedClockSec(sp);
+            if (!IsFinite(sp) || sp <= 0.05) sp = 1.0;
+            double clk = LiveChartExtractor.GetCurrentProjectedClockSec(sp);
+            return IsFinite(clk) ? clk : 0.0;
         }
 
         // ====== ADOFAI Gameplay Lifecycle Callbacks (via Harmony) ======

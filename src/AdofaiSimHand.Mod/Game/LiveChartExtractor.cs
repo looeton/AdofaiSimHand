@@ -28,16 +28,19 @@ namespace AdofaiSimHand.Mod.Game
     /// </summary>
     public static class LiveChartExtractor
     {
+        private static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
+        private static bool IsFinite(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
+
         public static double GetCurrentPlaybackSpeed()
         {
             try
             {
                 var cond = ADOBase.conductor;
-                if (cond != null && cond.song != null && cond.song.pitch > 0.05f)
+                if (cond != null && cond.song != null && IsFinite(cond.song.pitch) && cond.song.pitch > 0.05f)
                     return cond.song.pitch;
-                if (GCS.speedTrialMode && GCS.currentSpeedTrial > 0.05f)
+                if (GCS.speedTrialMode && IsFinite(GCS.currentSpeedTrial) && GCS.currentSpeedTrial > 0.05f)
                     return GCS.currentSpeedTrial;
-                if (GCS.practiceSpeed > 0.05f)
+                if (IsFinite(GCS.practiceSpeed) && GCS.practiceSpeed > 0.05f)
                     return GCS.practiceSpeed;
             }
             catch { }
@@ -55,14 +58,18 @@ namespace AdofaiSimHand.Mod.Game
             if (cond == null) return 0.0;
             try
             {
-                if (!GCS.d_oldConductor && !GCS.d_webglConductor && cond.hasSongStarted && cond.song != null && cond.dspTime > 0.0)
+                if (!GCS.d_oldConductor && !GCS.d_webglConductor && cond.hasSongStarted && cond.song != null &&
+                    IsFinite(cond.dspTime) && cond.dspTime > 0.0 &&
+                    IsFinite(cond.dspTimeSong) && IsFinite(scrConductor.calibration_i) && IsFinite(cond.addoffset))
                 {
-                    double pitch = cond.song.pitch > 0.05f ? cond.song.pitch : 1.0;
-                    return (cond.dspTime - cond.dspTimeSong - scrConductor.calibration_i) * pitch - cond.addoffset;
+                    double pitch = (IsFinite(cond.song.pitch) && cond.song.pitch > 0.05f) ? cond.song.pitch : 1.0;
+                    double livePos = (cond.dspTime - cond.dspTimeSong - scrConductor.calibration_i) * pitch - cond.addoffset;
+                    if (IsFinite(livePos))
+                        return livePos;
                 }
             }
             catch { }
-            return cond.songposition_minusi;
+            return IsFinite(cond.songposition_minusi) ? cond.songposition_minusi : double.NaN;
         }
 
         /// <summary>
@@ -72,8 +79,14 @@ namespace AdofaiSimHand.Mod.Game
         /// </summary>
         public static double GetCurrentProjectedClockSec(double playbackSpeed)
         {
+            if (!IsFinite(playbackSpeed))
+                return double.NaN;
             double speed = playbackSpeed > 0.05 ? playbackSpeed : 1.0;
-            return GetLiveSongPosition1xSec() / speed;
+            double pos1x = GetLiveSongPosition1xSec();
+            if (!IsFinite(pos1x))
+                return double.NaN;
+            double projected = pos1x / speed;
+            return IsFinite(projected) ? projected : double.NaN;
         }
 
         public static LiveChartContext TryExtractCurrent(ModSettings settings)
@@ -83,7 +96,7 @@ namespace AdofaiSimHand.Mod.Game
             if (lm == null || lm.listFloors == null || lm.listFloors.Count <= 1 || cond == null)
                 return null;
 
-            double baseBpm = cond.bpm > 1e-3f ? cond.bpm : 120.0;
+            double baseBpm = IsFinite(cond.bpm) && cond.bpm > 1e-3f ? cond.bpm : 120.0;
             double playbackSpeed = GetCurrentPlaybackSpeed();
             var floors = lm.listFloors;
 
@@ -91,8 +104,8 @@ namespace AdofaiSimHand.Mod.Game
             // Never build a bogus all-zero-timestamp plan before entryTime has actually been computed!
             if (floors.Count > 2)
             {
-                double firstEntry = floors[1] != null ? floors[1].entryTime : 0.0;
-                double lastEntry = floors[floors.Count - 1] != null ? floors[floors.Count - 1].entryTime : 0.0;
+                double firstEntry = floors[1] != null && IsFinite(floors[1].entryTime) ? floors[1].entryTime : 0.0;
+                double lastEntry = floors[floors.Count - 1] != null && IsFinite(floors[floors.Count - 1].entryTime) ? floors[floors.Count - 1].entryTime : 0.0;
                 if (lastEntry <= firstEntry + 1e-4)
                     return null;
             }
@@ -105,13 +118,14 @@ namespace AdofaiSimHand.Mod.Game
             {
                 var f = floors[i];
                 if (f == null || f.freeroamRemoved) continue;
+                if (!IsFinite(f.entryTime)) continue;
 
-                double tileBpm = baseBpm * (f.speed > 1e-4f ? f.speed : 1.0);
+                double tileBpm = baseBpm * (IsFinite(f.speed) && f.speed > 1e-4f ? f.speed : 1.0);
                 double hitTime1x = f.entryTime;
-                double prevTime1x = i > 0 && floors[i - 1] != null ? floors[i - 1].entryTime : 0.0;
+                double prevTime1x = i > 0 && floors[i - 1] != null && IsFinite(floors[i - 1].entryTime) ? floors[i - 1].entryTime : 0.0;
                 double dt1x = Math.Max(0.0, hitTime1x - prevTime1x);
                 beatAccum += dt1x * tileBpm / 60.0;
-                double beatVal = f.entryBeat >= 0.0 ? f.entryBeat : beatAccum;
+                double beatVal = IsFinite(f.entryBeat) && f.entryBeat >= 0.0 ? f.entryBeat : beatAccum;
 
                 // Verified from scrFloor..ctor & scrPlayer.UpdateHoldBehavior IL:
                 // non-hold tiles have holdLength == -1; ANY holdLength >= 0 (including 0!) is a real Hold tile,

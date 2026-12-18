@@ -30,9 +30,9 @@ namespace AdofaiSimHand.Core.Export
         {
             var inv = CultureInfo.InvariantCulture;
             var sb = new StringBuilder();
-            sb.AppendLine($"# AdofaiSimHand 16K 指法诊断表 — {plan.ChartName}");
+            sb.AppendLine($"# AdofaiSimHand 16K 指法诊断表 — {EscapeMdLine(plan.ChartName)}");
             sb.AppendLine();
-            sb.AppendLine($"- 布局预设: `{plan.LayoutPresetId}`");
+            sb.AppendLine($"- 布局预设: {EscapeMdCode(plan.LayoutPresetId)}");
             sb.AppendLine($"- 倍速: `{plan.PlaybackSpeed.ToString("F2", inv)}x` | 实际动用不同键数: `{plan.DistinctKeysUsedCount}` | 总动作数: `{plan.Hits.Count}`");
             sb.AppendLine($"- 可自动执行: `{(plan.CanAutoExecute ? "是" : "否（存在不可解冲突或配置错误）")}`");
             sb.AppendLine();
@@ -41,7 +41,7 @@ namespace AdofaiSimHand.Core.Export
             {
                 sb.AppendLine("## 物理冲突与诊断警告");
                 foreach (var d in plan.Diagnostics)
-                    sb.AppendLine($"- **[砖 #{d.TileIndex} / Action #{d.ActionIndex}] `{d.Code}`**: {d.Message}");
+                    sb.AppendLine($"- **[砖 #{d.TileIndex} / Action #{d.ActionIndex}] {EscapeMdCode(d.Code)}**: {EscapeMdLine(d.Message)}");
                 sb.AppendLine();
             }
 
@@ -58,7 +58,7 @@ namespace AdofaiSimHand.Core.Export
                   .Append(" | ").Append(h.ActiveTier)
                   .Append(" | ").Append(h.AssignedHand == HandSide.Left ? "左" : "右")
                   .Append(" | ").Append(h.ResolvedActuator)
-                  .Append(" | `").Append(h.KeyLabel).Append("`")
+                  .Append(" | ").Append(EscapeMdTableCode(h.KeyLabel))
                   .Append(" | ").Append(h.IsExecutable ? "YES" : "**NO**")
                   .Append(" | ").Append(EscapeMd(h.SelectionReason))
                   .Append(" | ").Append(EscapeMd(h.DiagnosticWarning ?? ""))
@@ -100,7 +100,7 @@ namespace AdofaiSimHand.Core.Export
             sb.AppendLine("{");
             sb.AppendLine($"  \"chartName\": {JsonStr(plan.ChartName)},");
             sb.AppendLine($"  \"layoutPresetId\": {JsonStr(plan.LayoutPresetId)},");
-            sb.AppendLine($"  \"playbackSpeed\": {plan.PlaybackSpeed.ToString("F4", inv)},");
+            sb.AppendLine($"  \"playbackSpeed\": {JsonNum(plan.PlaybackSpeed, "F4", inv)},");
             sb.AppendLine($"  \"distinctKeysUsed\": {plan.DistinctKeysUsedCount},");
             sb.AppendLine($"  \"canAutoExecute\": {(plan.CanAutoExecute ? "true" : "false")},");
             sb.AppendLine("  \"hits\": [");
@@ -110,9 +110,9 @@ namespace AdofaiSimHand.Core.Export
                 sb.Append("    {")
                   .Append($"\"action\":{h.ActionIndex},")
                   .Append($"\"tile\":{h.TileIndex},")
-                  .Append($"\"target1xMs\":{(h.TargetTime1xSec * 1000.0).ToString("F2", inv)},")
-                  .Append($"\"pressMs\":{(h.PressTimeSec * 1000.0).ToString("F2", inv)},")
-                  .Append($"\"releaseMs\":{(h.ReleaseTimeSec * 1000.0).ToString("F2", inv)},")
+                  .Append($"\"target1xMs\":{JsonNum(h.TargetTime1xSec * 1000.0, "F2", inv)},")
+                  .Append($"\"pressMs\":{JsonNum(h.PressTimeSec * 1000.0, "F2", inv)},")
+                  .Append($"\"releaseMs\":{JsonNum(h.ReleaseTimeSec * 1000.0, "F2", inv)},")
                   .Append($"\"tabub\":{h.TabubId},")
                   .Append($"\"hand\":{JsonStr(h.AssignedHand.ToString())},")
                   .Append($"\"actuator\":{JsonStr(h.ResolvedActuator.ToString())},")
@@ -233,7 +233,22 @@ namespace AdofaiSimHand.Core.Export
             };
         }
 
-        private static string EscapeMd(string s) => (s ?? "").Replace("|", "\\|").Replace("\r", "").Replace("\n", " ");
+        private static string EscapeMdLine(string s)
+            => (s ?? "").Replace("\r\n", " ").Replace("\r", " ").Replace("\n", " ").Replace("\t", " ");
+
+        private static string EscapeMd(string s)
+            => EscapeMdLine(s).Replace("|", "\\|");
+
+        private static string EscapeMdCode(string s)
+        {
+            string clean = EscapeMdLine(s);
+            if (clean.IndexOf('`') < 0)
+                return "`" + clean + "`";
+            return "`` " + clean.Replace("``", "` `") + " ``";
+        }
+
+        private static string EscapeMdTableCode(string s)
+            => EscapeMdCode(s).Replace("|", "\\|");
 
         private static string CsvEscape(string s)
         {
@@ -243,10 +258,38 @@ namespace AdofaiSimHand.Core.Export
             return s;
         }
 
+        private static string JsonNum(double v, string fmt, CultureInfo inv)
+            => PlannerSettings.IsFinite(v) ? v.ToString(fmt, inv) : "null";
+
         private static string JsonStr(string s)
         {
-            s = (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
-            return "\"" + s + "\"";
+            if (string.IsNullOrEmpty(s))
+                return "\"\"";
+
+            var sb = new StringBuilder(s.Length + 2);
+            sb.Append('"');
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20)
+                            sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        else
+                            sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+            return sb.ToString();
         }
     }
 }

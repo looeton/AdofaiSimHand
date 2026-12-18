@@ -82,6 +82,24 @@ namespace AdofaiSimHand.Mod.UI
             }
             GUILayout.Space(8);
 
+            if (!string.IsNullOrEmpty(s.LoadWarning))
+            {
+                GUILayout.BeginHorizontal("box");
+                GUILayout.Label("<color=yellow><b>[配置恢复提示]</b> " + s.LoadWarning + "</color>");
+                if (GUILayout.Button("写回并关闭", GUILayout.Width(96)))
+                {
+                    s.Save(Main.ModDir);
+                    s.ClearLoadWarning();
+                    _statusBanner = "已写回当前配置并保留有效备份。";
+                }
+                if (GUILayout.Button("忽略", GUILayout.Width(52)))
+                {
+                    s.ClearLoadWarning();
+                }
+                GUILayout.EndHorizontal();
+                GUILayout.Space(4);
+            }
+
             if (!string.IsNullOrEmpty(_statusBanner))
             {
                 GUILayout.Label("<b>[提示]</b> " + _statusBanner);
@@ -345,8 +363,8 @@ namespace AdofaiSimHand.Mod.UI
             bool jitter = GUILayout.Toggle(s.EnableHumanJitter, $" 启用可选拟人时间微抖动 (σ={s.JitterSigmaMs:F1}ms, 学习打谱建议关闭)");
             if (jitter != s.EnableHumanJitter) { s.EnableHumanJitter = jitter; changed = true; }
 
-            // Live config conflict validator!
-            var issues = s.BuildPlannerSettings(1.0, null).ValidateConfig();
+            // Live config conflict validator (covers both PlannerSettings and ModSettings fields)!
+            var issues = s.ValidateModSettings();
             foreach (var iss in issues)
             {
                 string col = iss.IsError ? "red" : "yellow";
@@ -503,11 +521,13 @@ namespace AdofaiSimHand.Mod.UI
 
         private static bool SliderDouble(string label, ref double val, double min, double max, string fmt)
         {
+            bool finite = PlannerSettings.IsFinite(val);
+            float sliderVal = finite ? Mathf.Clamp((float)val, (float)min, (float)max) : (float)min;
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"{label}: {val.ToString(fmt)}", GUILayout.Width(280));
-            float next = GUILayout.HorizontalSlider((float)val, (float)min, (float)max, GUILayout.Width(180));
+            GUILayout.Label(finite ? $"{label}: {val.ToString(fmt)}" : $"{label}: <color=red>{val}</color>", GUILayout.Width(280));
+            float next = GUILayout.HorizontalSlider(sliderVal, (float)min, (float)max, GUILayout.Width(180));
             GUILayout.EndHorizontal();
-            if (Math.Abs(next - val) > 0.5)
+            if (Math.Abs(next - sliderVal) > 0.5f)
             {
                 val = Math.Round(next);
                 return true;
@@ -517,11 +537,13 @@ namespace AdofaiSimHand.Mod.UI
 
         private static bool SliderFloat(string label, ref float val, float min, float max)
         {
+            bool finite = ModSettings.IsFiniteFloat(val);
+            float sliderVal = finite ? Mathf.Clamp(val, min, max) : min;
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"{label}: {val:F2}", GUILayout.Width(280));
-            float next = Mathf.Round(GUILayout.HorizontalSlider(val, min, max, GUILayout.Width(180)) * 100f) / 100f;
+            GUILayout.Label(finite ? $"{label}: {val:F2}" : $"{label}: <color=red>{val}</color>", GUILayout.Width(280));
+            float next = Mathf.Round(GUILayout.HorizontalSlider(sliderVal, min, max, GUILayout.Width(180)) * 100f) / 100f;
             GUILayout.EndHorizontal();
-            if (Math.Abs(next - val) >= 0.01f)
+            if (Math.Abs(next - sliderVal) >= 0.01f)
             {
                 val = next;
                 return true;

@@ -52,10 +52,14 @@ namespace AdofaiSimHand.Core.Runtime
         private int _scanCursor;
         private int _recommendedPassedCursor;
         private double _lastPressTimeSec = double.NaN;
+        private double _lastObservedClockSec = double.NaN;
+        private double _prevObservedClockSec = double.NaN;
         private readonly List<int> _tentativelySkippedAtLastTime = new List<int>();
 
         private const double DueToleranceSec = 1e-8;
         private const double WrongKeyFutureToleranceSec = 0.025;
+
+        private static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
 
         public double MatchWindowMs { get; set; } = 120.0;
         public int RealignLookaheadHits { get; set; } = 6;
@@ -84,6 +88,8 @@ namespace AdofaiSimHand.Core.Runtime
             }
             _recommendedPassedCursor = _scanCursor;
             _lastPressTimeSec = double.NaN;
+            _lastObservedClockSec = double.NaN;
+            _prevObservedClockSec = double.NaN;
             _tentativelySkippedAtLastTime.Clear();
             RealPlayerStats = new InputStreamStats();
             RecommendedCoachStats = new InputStreamStats();
@@ -96,7 +102,23 @@ namespace AdofaiSimHand.Core.Runtime
         /// </summary>
         public void ObserveTimelineClock(double currentTimeSec)
         {
-            if (_plan == null) return;
+            if (_plan == null || !IsFinite(currentTimeSec)) return;
+
+            if (double.IsNaN(_lastObservedClockSec))
+            {
+                _lastObservedClockSec = currentTimeSec;
+            }
+            else if (currentTimeSec > _lastObservedClockSec + 1e-9)
+            {
+                _prevObservedClockSec = _lastObservedClockSec;
+                _lastObservedClockSec = currentTimeSec;
+            }
+            else if (currentTimeSec < _lastObservedClockSec - 1e-9)
+            {
+                _prevObservedClockSec = double.NaN;
+                _lastObservedClockSec = currentTimeSec;
+            }
+
             if (!double.IsNaN(_lastPressTimeSec) && currentTimeSec > _lastPressTimeSec + 1e-9)
                 _tentativelySkippedAtLastTime.Clear();
 
@@ -398,7 +420,8 @@ namespace AdofaiSimHand.Core.Runtime
             double bestScore = double.PositiveInfinity;
             int limit = ComputeSearchLimit(pressTimeSec, windowSec, minHitsAhead: 1);
 
-            bool hasDueExact = false;
+            bool hasFreshDueExact = false;
+            bool usePrevBoundary = !double.IsNaN(_prevObservedClockSec) && pressTimeSec >= _prevObservedClockSec - 1e-9;
             for (int i = _scanCursor; i < limit; i++)
             {
                 if (_matchedHits[i]) continue;
@@ -407,8 +430,11 @@ namespace AdofaiSimHand.Core.Runtime
                     h.PressTimeSec <= pressTimeSec + DueToleranceSec &&
                     Math.Abs(pressTimeSec - h.PressTimeSec) <= windowSec)
                 {
-                    hasDueExact = true;
-                    break;
+                    if (!usePrevBoundary || h.PressTimeSec > _prevObservedClockSec - 1e-9)
+                    {
+                        hasFreshDueExact = true;
+                        break;
+                    }
                 }
             }
 
@@ -459,7 +485,7 @@ namespace AdofaiSimHand.Core.Runtime
                 if (skippedGroups > 0 && isFutureHit)
                 {
                     double futureMs = (h.PressTimeSec - pressTimeSec) * 1000.0;
-                    earlySkipPenalty = hasDueExact ? (40.0 + futureMs) : futureMs;
+                    earlySkipPenalty = hasFreshDueExact ? (40.0 + futureMs) : futureMs;
                 }
 
                 double score = absErrSec * 1000.0 + keyPenalty + skipPenalty + earlySkipPenalty;

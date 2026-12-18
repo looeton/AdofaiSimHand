@@ -355,13 +355,14 @@ namespace AdofaiSimHand.Mod.UI
             if (!_built || slotIndex < 0 || slotIndex >= 16) return;
             var cell = _cells[slotIndex];
             float now = Time.unscaledTime;
+            float safeFlashSec = SafeClamp(minFlashSec, 0f, 1.0f, 0.035f);
 
             if (pressed)
             {
                 cell.LogicalHeld = true;
                 cell.PressCount++;
                 cell.CountText.text = cell.PressCount.ToString();
-                cell.FlashUntilUnscaled = Math.Max(cell.FlashUntilUnscaled, now + minFlashSec);
+                cell.FlashUntilUnscaled = Math.Max(cell.FlashUntilUnscaled, now + safeFlashSec);
                 _recentPressTimestamps.Enqueue(now);
 
                 if (spawnRain) SpawnRainBar(slotIndex);
@@ -407,13 +408,19 @@ namespace AdofaiSimHand.Mod.UI
             }
             if (!showHud) return;
 
-            // Update panel transform & opacity
-            _panelRoot.anchorMin = new Vector2(settings.HudPosX, settings.HudPosY);
-            _panelRoot.anchorMax = new Vector2(settings.HudPosX, settings.HudPosY);
+            // Update panel transform & opacity (safe against NaN/Infinity config values)
+            float posX = SafeClamp(settings.HudPosX, 0.0f, 1.0f, 0.5f);
+            float posY = SafeClamp(settings.HudPosY, 0.0f, 1.0f, 0.21f);
+            float scale = SafeClamp(settings.HudScale, 0.5f, 2.0f, 1.0f);
+            float opacity = SafeClamp(settings.HudOpacity, 0.2f, 1.0f, 0.92f);
+            double lookaheadSec = SafeClampDouble(settings.LookaheadMs, 50.0, 5000.0, 450.0) / 1000.0;
+
+            _panelRoot.anchorMin = new Vector2(posX, posY);
+            _panelRoot.anchorMax = new Vector2(posX, posY);
             _panelRoot.pivot = new Vector2(0.5f, 0.5f);
             _panelRoot.anchoredPosition = Vector2.zero;
-            _panelRoot.localScale = Vector3.one * Mathf.Clamp(settings.HudScale, 0.5f, 2.0f);
-            _canvasGroup.alpha = Mathf.Clamp(settings.HudOpacity, 0.2f, 1.0f);
+            _panelRoot.localScale = Vector3.one * scale;
+            _canvasGroup.alpha = opacity;
 
             // Compute live KPS (1-second rolling window)
             float now = Time.unscaledTime;
@@ -422,7 +429,7 @@ namespace AdofaiSimHand.Mod.UI
             int kps = _recentPressTimestamps.Count;
 
             // Update rain bars
-            UpdateRainBars(Time.unscaledDeltaTime, settings.EnableHudRain);
+            UpdateRainBars(SafeClamp(Time.unscaledDeltaTime, 0f, 0.25f, 0f), settings.EnableHudRain);
 
             // Reset lookahead indicators
             for (int i = 0; i < 16; i++)
@@ -468,13 +475,13 @@ namespace AdofaiSimHand.Mod.UI
                         cell.Border.color = h.IsExecutable ? new Color(1f, 0.92f, 0.30f, 1f) : new Color(1f, 0.25f, 0.25f, 1f);
                         if (string.IsNullOrEmpty(cell.BadgeText.text))
                             cell.BadgeText.text = (i + 1).ToString();
-                        float prog = ComputeApproachProgress(currentProjectedSec, h.PressTimeSec, settings.LookaheadMs / 1000.0);
+                        float prog = ComputeApproachProgress(currentProjectedSec, h.PressTimeSec, lookaheadSec);
                         cell.LookaheadFill.rectTransform.anchorMax = new Vector2(1f, prog);
                     }
                 }
                 else
                 {
-                    var upcoming = scheduler.GetUpcomingHits(currentProjectedSec, settings.LookaheadMs / 1000.0, 6);
+                    var upcoming = scheduler.GetUpcomingHits(currentProjectedSec, lookaheadSec, 6);
                     for (int i = 0; i < upcoming.Count; i++)
                     {
                         var h = upcoming[i];
@@ -486,7 +493,7 @@ namespace AdofaiSimHand.Mod.UI
                             cell.Border.color = !h.IsExecutable
                                 ? new Color(1f, 0.22f, 0.22f, 1f)
                                 : (i == 0 ? new Color(1f, 0.95f, 0.35f, 1f) : new Color(0.65f, 0.88f, 1f, 0.9f));
-                            float prog = ComputeApproachProgress(currentProjectedSec, h.PressTimeSec, settings.LookaheadMs / 1000.0);
+                            float prog = ComputeApproachProgress(currentProjectedSec, h.PressTimeSec, lookaheadSec);
                             cell.LookaheadFill.rectTransform.anchorMax = new Vector2(1f, prog);
                         }
                     }
@@ -547,8 +554,28 @@ namespace AdofaiSimHand.Mod.UI
             _warningText.text = extraWarning ?? "";
         }
 
+        private static float SafeClamp(float value, float min, float max, float fallback)
+        {
+            if (float.IsNaN(value) || float.IsInfinity(value))
+                return fallback;
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
+        }
+
+        private static double SafeClampDouble(double value, double min, double max, double fallback)
+        {
+            if (double.IsNaN(value) || double.IsInfinity(value))
+                return fallback;
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
+        }
+
         private static float ComputeApproachProgress(double nowSec, double targetSec, double lookaheadSec)
         {
+            if (!PlannerSettings.IsFinite(nowSec) || !PlannerSettings.IsFinite(targetSec) || !PlannerSettings.IsFinite(lookaheadSec))
+                return 0f;
             if (lookaheadSec <= 1e-3) return 1f;
             double rem = targetSec - nowSec;
             if (rem <= 0) return 1f;

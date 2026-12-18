@@ -104,33 +104,145 @@ namespace AdofaiSimHand.Core.Planner
         // Per-chart manual tile overrides
         public List<TileOverrideRule> TileOverrides { get; set; } = new List<TileOverrideRule>();
 
-        public double NominalHoldMs => HoldTimeBpm > 1e-3
-            ? Math.Max(MinHoldMs, Math.Min(MaxHoldMs, 60000.0 / HoldTimeBpm))
-            : Math.Max(MinHoldMs, 40.0);
+        public static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
+
+        public double NominalHoldMs
+        {
+            get
+            {
+                double minH = IsFinite(MinHoldMs) && MinHoldMs >= 1.0 ? MinHoldMs : 15.0;
+                double maxH = IsFinite(MaxHoldMs) && MaxHoldMs >= minH ? MaxHoldMs : Math.Max(minH, 90.0);
+                if (IsFinite(HoldTimeBpm) && HoldTimeBpm > 1e-3)
+                    return Math.Max(minH, Math.Min(maxH, 60000.0 / HoldTimeBpm));
+                return Math.Max(minH, Math.Min(maxH, 40.0));
+            }
+        }
 
         public List<ConfigValidationIssue> ValidateConfig(double? overridePlaybackSpeed = null)
         {
             var issues = new List<ConfigValidationIssue>();
             double speedToValidate = overridePlaybackSpeed ?? PlaybackSpeed;
-            if (MaxIndexBpm <= 0)
+
+            if (!IsFinite(MaxIndexBpm) || MaxIndexBpm <= 0.0 || MaxIndexBpm > 10000.0)
             {
                 issues.Add(new ConfigValidationIssue
                 {
                     IsError = true,
                     Code = "INVALID_MAX_INDEX",
-                    Message = "MaxIndexBpm 必须大于 0。"
+                    Message = $"MaxIndexBpm ({MaxIndexBpm}) 必须为有限数值且处于 (0, 10000] 范围内。"
                 });
             }
-            if (MinHoldMs < 1.0 || MaxHoldMs < MinHoldMs)
+            if (!IsFinite(HoldTimeBpm) || HoldTimeBpm <= 0.0 || HoldTimeBpm > 10000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_HOLD_TIME_BPM",
+                    Message = $"HoldTimeBpm ({HoldTimeBpm}) 必须为有限数值且处于 (0, 10000] 范围内。"
+                });
+            }
+            if (!IsFinite(MinHoldMs) || !IsFinite(MaxHoldMs) ||
+                MinHoldMs < 1.0 || MinHoldMs > 1000.0 ||
+                MaxHoldMs < MinHoldMs || MaxHoldMs > 5000.0)
             {
                 issues.Add(new ConfigValidationIssue
                 {
                     IsError = true,
                     Code = "INVALID_HOLD_BOUNDS",
-                    Message = $"按压时长范围无效（MinHoldMs={MinHoldMs}, MaxHoldMs={MaxHoldMs}）。"
+                    Message = $"按压时长范围无效（MinHoldMs={MinHoldMs}, MaxHoldMs={MaxHoldMs}，需有限且 1<=MinHoldMs<=1000, MinHoldMs<=MaxHoldMs<=5000）。"
                 });
             }
-            if (NeverRollBpm > 0 && AlwaysRollBpm > 0 && AlwaysRollBpm <= NeverRollBpm)
+            if (!IsFinite(MinKeyResetCooldownMs) || MinKeyResetCooldownMs < 0.0 || MinKeyResetCooldownMs > 1000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_KEY_COOLDOWN",
+                    Message = $"MinKeyResetCooldownMs ({MinKeyResetCooldownMs}) 必须为有限数值且处于 [0, 1000] ms。"
+                });
+            }
+            if (!IsFinite(MinActuatorSwitchMs) || MinActuatorSwitchMs < 0.0 || MinActuatorSwitchMs > 1000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_ACTUATOR_SWITCH",
+                    Message = $"MinActuatorSwitchMs ({MinActuatorSwitchMs}) 必须为有限数值且处于 [0, 1000] ms。"
+                });
+            }
+            if (!IsFinite(FixedIdleResetMs) || FixedIdleResetMs < 0.0 || FixedIdleResetMs > 10000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_IDLE_RESET",
+                    Message = $"FixedIdleResetMs ({FixedIdleResetMs}) 必须为有限数值且处于 [0, 10000] ms。"
+                });
+            }
+            if (!IsFinite(NeverRollBpm) || NeverRollBpm < 0.0 || NeverRollBpm > 100000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_NEVER_ROLL_BPM",
+                    Message = $"NeverRollBpm ({NeverRollBpm}) 必须为有限数值且处于 [0, 100000]。"
+                });
+            }
+            if (!IsFinite(AlwaysRollBpm) || AlwaysRollBpm < 0.0 || AlwaysRollBpm > 100000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_ALWAYS_ROLL_BPM",
+                    Message = $"AlwaysRollBpm ({AlwaysRollBpm}) 必须为有限数值且处于 [0, 100000]。"
+                });
+            }
+            if (!IsFinite(NeverIndexBpm) || NeverIndexBpm < 0.0 || NeverIndexBpm > 100000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_NEVER_INDEX_BPM",
+                    Message = $"NeverIndexBpm ({NeverIndexBpm}) 必须为有限数值且处于 [0, 100000]。"
+                });
+            }
+            if (!IsFinite(AlwaysIndexBpm) || AlwaysIndexBpm < 0.0 || AlwaysIndexBpm > 100000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_ALWAYS_INDEX_BPM",
+                    Message = $"AlwaysIndexBpm ({AlwaysIndexBpm}) 必须为有限数值且处于 [0, 100000]。"
+                });
+            }
+            if (!IsFinite(ReverseReleaseStepMs) || ReverseReleaseStepMs < 0.0 || ReverseReleaseStepMs > 500.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_REVERSE_RELEASE_STEP",
+                    Message = $"ReverseReleaseStepMs ({ReverseReleaseStepMs}) 必须为有限数值且处于 [0, 500] ms。"
+                });
+            }
+            if (!IsFinite(TogetherReleaseSpreadMs) || TogetherReleaseSpreadMs < 0.0 || TogetherReleaseSpreadMs > 500.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_TOGETHER_RELEASE_SPREAD",
+                    Message = $"TogetherReleaseSpreadMs ({TogetherReleaseSpreadMs}) 必须为有限数值且处于 [0, 500] ms。"
+                });
+            }
+            if (!IsFinite(JitterSigmaMs) || JitterSigmaMs < 0.0 || JitterSigmaMs > 100.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_JITTER_SIGMA",
+                    Message = $"JitterSigmaMs ({JitterSigmaMs}) 必须为有限数值且处于 [0, 100] ms。"
+                });
+            }
+            if (IsFinite(NeverRollBpm) && IsFinite(AlwaysRollBpm) && NeverRollBpm > 0 && AlwaysRollBpm > 0 && AlwaysRollBpm <= NeverRollBpm)
             {
                 issues.Add(new ConfigValidationIssue
                 {
@@ -139,7 +251,7 @@ namespace AdofaiSimHand.Core.Planner
                     Message = $"规则冲突：AlwaysRollBpm ({AlwaysRollBpm}) <= NeverRollBpm ({NeverRollBpm})，两项强制规则区间重叠矛盾。"
                 });
             }
-            if (NeverIndexBpm > 0 && AlwaysIndexBpm > 0 && AlwaysIndexBpm <= NeverIndexBpm)
+            if (IsFinite(NeverIndexBpm) && IsFinite(AlwaysIndexBpm) && NeverIndexBpm > 0 && AlwaysIndexBpm > 0 && AlwaysIndexBpm <= NeverIndexBpm)
             {
                 issues.Add(new ConfigValidationIssue
                 {
@@ -148,7 +260,7 @@ namespace AdofaiSimHand.Core.Planner
                     Message = $"规则冲突：AlwaysIndexBpm ({AlwaysIndexBpm}) <= NeverIndexBpm ({NeverIndexBpm})，两项换手规则区间重叠矛盾。"
                 });
             }
-            if (NeverRollBpm > 0 && NeverRollBpm > MaxIndexBpm)
+            if (IsFinite(NeverRollBpm) && IsFinite(MaxIndexBpm) && NeverRollBpm > 0 && MaxIndexBpm > 0 && NeverRollBpm > MaxIndexBpm)
             {
                 issues.Add(new ConfigValidationIssue
                 {
@@ -157,13 +269,13 @@ namespace AdofaiSimHand.Core.Planner
                     Message = $"提示：NeverRollBpm ({NeverRollBpm}) 高于 MaxIndexBpm ({MaxIndexBpm})，在 ({MaxIndexBpm}, {NeverRollBpm}] 区间将按高优先级禁止合组。"
                 });
             }
-            if (speedToValidate <= 0.05 || speedToValidate > 5.0)
+            if (!IsFinite(speedToValidate) || speedToValidate <= 0.05 || speedToValidate > 5.0)
             {
                 issues.Add(new ConfigValidationIssue
                 {
                     IsError = true,
                     Code = "INVALID_SPEED",
-                    Message = $"PlaybackSpeed ({speedToValidate}) 超出合理范围 (0.05..5.0)。"
+                    Message = $"PlaybackSpeed ({speedToValidate}) 必须为有限数值且处于合理范围 (0.05..5.0]。"
                 });
             }
             return issues;
@@ -245,7 +357,9 @@ namespace AdofaiSimHand.Core.Planner
             PlannerSettingsHash = (settings ?? new PlannerSettings()).ComputeSettingsHash();
             bool replanSpeed = settings != null && settings.SpeedMode == SpeedPlanningMode.ReplanForCurrentSpeed;
             QuantizedSpeedBps = replanSpeed
-                ? (int)Math.Round(settings.PlaybackSpeed * 10000.0)
+                ? (PlannerSettings.IsFinite(settings.PlaybackSpeed)
+                    ? (int)Math.Round(Math.Max(-100000.0, Math.Min(100000.0, settings.PlaybackSpeed)) * 10000.0)
+                    : 0)
                 : 10000;
             ReplanSpeedToken = replanSpeed
                 ? settings.PlaybackSpeed.ToString("G17", CultureInfo.InvariantCulture)

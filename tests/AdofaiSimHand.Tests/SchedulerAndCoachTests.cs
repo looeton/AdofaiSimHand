@@ -688,5 +688,151 @@ namespace AdofaiSimHand.Tests
             Assert.Equal(11, fb12.SkippedMissedCount);
             Assert.Equal(11, m12.RealPlayerStats.MissedRecommendedCount);
         }
+
+        [Fact]
+        public void CoachMatcher_StaleDueExact_AllowsNearlyDueFutureExact_WhilePreserving30HzFreshDueFrame()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var planner = new Human16KPlanner();
+
+            // 1) Round-7 Section 2 boundary: 0, 25, 51 ms (P, E, P) observed at 0, 16, 33, ms.
+            //    At 50 ms, Tile 1 (0ms) is stale (<= prevClock 33ms), so pressing P 1ms early for Tile 3 matches Tile 3 (-1ms),
+            //    consistent with 51ms (0ms) and 52ms (+1ms), while pressing P at 33ms still attributes to Tile 1 (+33ms).
+            var settings = new PlannerSettings();
+            settings.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 1, ForceHand = HandSide.Right });
+            settings.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 2, EndTileIndex = 2, ForceHand = HandSide.Left });
+            settings.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 3, EndTileIndex = 3, ForceHand = HandSide.Right });
+
+            var plan = planner.Plan(MakeTimesMs(0, 25, 51), layout, settings);
+            Assert.True(plan.CanAutoExecute);
+            Assert.Equal(new[] { VirtualKeyCode.P, VirtualKeyCode.E, VirtualKeyCode.P }, plan.Hits.Select(h => h.PhysicalKey).ToArray());
+
+            CoachMatchFeedback ProbeAt(double ms, params double[] priorObsMs)
+            {
+                var m = new LiveCoachMatcher();
+                m.Reset(plan, layout);
+                foreach (double t in priorObsMs)
+                    m.ObserveTimelineClock(t / 1000.0);
+                m.ObserveTimelineClock(ms / 1000.0);
+                return m.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.P }, ms / 1000.0)[0];
+            }
+
+            var at50 = ProbeAt(50, 0, 16, 33);
+            Assert.True(at50.Matched && at50.ExactKeyMatched);
+            Assert.Equal(3, at50.MatchedTileIndex);
+            Assert.Equal(-1.0, at50.TimingOffsetMs, 3);
+            Assert.Equal(2, at50.SkippedMissedCount);
+
+            var at51 = ProbeAt(51, 0, 16, 33);
+            Assert.True(at51.Matched && at51.ExactKeyMatched);
+            Assert.Equal(3, at51.MatchedTileIndex);
+            Assert.Equal(0.0, at51.TimingOffsetMs, 3);
+
+            var at52 = ProbeAt(52, 0, 16, 33);
+            Assert.True(at52.Matched && at52.ExactKeyMatched);
+            Assert.Equal(3, at52.MatchedTileIndex);
+            Assert.Equal(1.0, at52.TimingOffsetMs, 3);
+
+            var at33 = ProbeAt(33, 0, 16);
+            Assert.True(at33.Matched && at33.ExactKeyMatched);
+            Assert.Equal(1, at33.MatchedTileIndex);
+            Assert.Equal(33.0, at33.TimingOffsetMs, 3);
+
+            // 2) Tight 30 Hz repeated-key frame: 0.1, 16.0, 38.1 ms (P, E, P) at 33.33 ms with prevClock=0.
+            //    Tile 1 releases at 16.0ms (HandSwitchTogether) -> P finishes 22ms cooldown at 38.0ms -> Tile 3 reuses P.
+            //    Tile 1 (0.1ms > prevClock 0ms) is freshly due this frame, so it MUST NOT be stolen by Tile 3 (4.77ms future)!
+            var tightPlan = planner.Plan(MakeTimesMs(0.1, 16.0, 38.1), layout, settings);
+            Assert.True(tightPlan.CanAutoExecute);
+            Assert.Equal(new[] { VirtualKeyCode.P, VirtualKeyCode.E, VirtualKeyCode.P }, tightPlan.Hits.Select(h => h.PhysicalKey).ToArray());
+
+            var mSingle = new LiveCoachMatcher();
+            mSingle.Reset(tightPlan, layout);
+            mSingle.ObserveTimelineClock(0.0);
+            mSingle.ObserveTimelineClock(1.0 / 30.0);
+            var singleFb = mSingle.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.P }, 1.0 / 30.0)[0];
+            Assert.True(singleFb.Matched && singleFb.ExactKeyMatched);
+            Assert.Equal(1, singleFb.MatchedTileIndex);
+
+            var mBatch = new LiveCoachMatcher();
+            mBatch.Reset(tightPlan, layout);
+            mBatch.ObserveTimelineClock(0.0);
+            mBatch.ObserveTimelineClock(1.0 / 30.0);
+            var f1 = mBatch.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.E, VirtualKeyCode.P }, 1.0 / 30.0);
+            mBatch.ObserveTimelineClock(2.0 / 30.0);
+            var f2 = mBatch.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.P }, 2.0 / 30.0);
+            Assert.Equal(new[] { 2, 1 }, f1.Select(f => f.MatchedTileIndex).ToArray());
+            Assert.Single(f2);
+            Assert.Equal(3, f2[0].MatchedTileIndex);
+            Assert.Equal(3, mBatch.RealPlayerStats.ExactKeyMatchedCount);
+            Assert.Equal(0, mBatch.RealPlayerStats.MissedRecommendedCount);
+
+            // 3) Tight 2-tile same-key 30 Hz single-key frame (0.1, 37.5 ms forced P, P) at 33.33ms with prevClock=0:
+            //    Only skippedGroups=1 (skipPenalty=14), so without the +40 fresh-due guard Tile 2 (22.34) would steal Tile 1 (33.23)!
+            var twoSameSettings = new PlannerSettings();
+            twoSameSettings.TileOverrides.Add(new TileOverrideRule { StartTileIndex = 1, EndTileIndex = 2, ForcePhysicalKey = VirtualKeyCode.P });
+            var twoSamePlan = planner.Plan(MakeTimesMs(0.1, 37.5), layout, twoSameSettings);
+            Assert.True(twoSamePlan.CanAutoExecute);
+            Assert.Equal(new[] { VirtualKeyCode.P, VirtualKeyCode.P }, twoSamePlan.Hits.Select(h => h.PhysicalKey).ToArray());
+
+            var mTwoSame = new LiveCoachMatcher();
+            mTwoSame.Reset(twoSamePlan, layout);
+            mTwoSame.ObserveTimelineClock(0.0);
+            mTwoSame.ObserveTimelineClock(1.0 / 30.0);
+            var twoSameFb = mTwoSame.RecordRealPlayerFramePresses(new[] { VirtualKeyCode.P }, 1.0 / 30.0)[0];
+            Assert.True(twoSameFb.Matched && twoSameFb.ExactKeyMatched);
+            Assert.Equal(1, twoSameFb.MatchedTileIndex);
+        }
+
+        [Fact]
+        public void Scheduler_NonFiniteClockAndMaxLateDispatchMs_HaltSafelyWithoutConsumingFutureEvents()
+        {
+            var chart = MakeTimesMs(0, 200, 400);
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var plan = new Human16KPlanner().Plan(chart, layout, new PlannerSettings());
+            Assert.True(plan.CanAutoExecute);
+
+            // 1) NaN runtime clock after Tile #1 KeyDown MUST emergency-release held key and NOT advance NextEventIndex!
+            var schedNan = new PlaybackSchedulerCore { MaxLateDispatchMs = 45.0 };
+            schedNan.LoadPlan(plan, startTileIndex: 1, startClockSec: 0.0);
+            var step0 = schedNan.Step(0.010, enforceAutoExecutableGate: true);
+            Assert.Single(step0, e => e.SourceEvent.Kind == ScheduledKeyEventKind.KeyDown && e.Status == DispatchStatus.Dispatched);
+            Assert.Single(schedNan.ActiveHeldKeys);
+            int nextIdxBeforeNan = schedNan.NextEventIndex;
+
+            var nanOut = schedNan.Step(double.NaN, enforceAutoExecutableGate: true);
+            Assert.DoesNotContain(nanOut, e => e.Status == DispatchStatus.Dispatched);
+            Assert.Contains(nanOut, e => e.Status == DispatchStatus.EmergencyReleased);
+            Assert.Empty(schedNan.ActiveHeldKeys);
+            Assert.Equal(nextIdxBeforeNan, schedNan.NextEventIndex);
+
+            // 2) Infinity clocks (and non-finite actualClockSec) at start must emit zero Dispatched events and consume nothing.
+            foreach (double badClock in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+            {
+                var s = new PlaybackSchedulerCore { MaxLateDispatchMs = 45.0 };
+                s.LoadPlan(plan, startTileIndex: 1, startClockSec: 0.0);
+                var evs = s.Step(badClock, enforceAutoExecutableGate: true);
+                Assert.DoesNotContain(evs, e => e.Status == DispatchStatus.Dispatched);
+                Assert.Empty(s.ActiveHeldKeys);
+                Assert.Equal(0, s.NextEventIndex);
+            }
+
+            var schedBadActual = new PlaybackSchedulerCore { MaxLateDispatchMs = 45.0 };
+            schedBadActual.LoadPlan(plan, startTileIndex: 1, startClockSec: 0.0);
+            var badActualOut = schedBadActual.Step(0.200, enforceAutoExecutableGate: true, actualClockSec: double.NaN);
+            Assert.DoesNotContain(badActualOut, e => e.Status == DispatchStatus.Dispatched);
+            Assert.Empty(schedBadActual.ActiveHeldKeys);
+            Assert.Equal(0, schedBadActual.NextEventIndex);
+
+            // 3) Non-finite MaxLateDispatchMs (NaN / Infinity) MUST NOT bypass late drop or dispatch expired hits!
+            foreach (double badLate in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+            {
+                var s = new PlaybackSchedulerCore { MaxLateDispatchMs = badLate };
+                s.LoadPlan(plan, startTileIndex: 1, startClockSec: 0.0);
+                var evs = s.Step(1.0, enforceAutoExecutableGate: true);
+                Assert.DoesNotContain(evs, e => e.Status == DispatchStatus.Dispatched);
+                Assert.Empty(s.ActiveHeldKeys);
+                Assert.Equal(0, s.ComputeTelemetrySummary().DispatchedKeyDowns);
+            }
+        }
     }
 }

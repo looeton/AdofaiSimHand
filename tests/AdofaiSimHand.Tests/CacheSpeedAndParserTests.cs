@@ -1,11 +1,14 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
 using AdofaiSimHand.Core.Chart;
 using AdofaiSimHand.Core.Export;
 using AdofaiSimHand.Core.Layout;
 using AdofaiSimHand.Core.Planner;
+using AdofaiSimHand.Core.Runtime;
 using Xunit;
 
 namespace AdofaiSimHand.Tests
@@ -409,6 +412,178 @@ namespace AdofaiSimHand.Tests
 
             engine.ClearCache();
             Assert.Empty(dict);
+        }
+
+        [Fact]
+        public void PlannerSettings_ValidateConfig_RejectsAllNonFiniteAndOutOfRangeFloats()
+        {
+            var cases = new (string ExpectedCode, Action<PlannerSettings> Mutate)[]
+            {
+                ("INVALID_SPEED", s => s.PlaybackSpeed = double.NaN),
+                ("INVALID_SPEED", s => s.PlaybackSpeed = double.PositiveInfinity),
+                ("INVALID_MAX_INDEX", s => s.MaxIndexBpm = double.NaN),
+                ("INVALID_MAX_INDEX", s => s.MaxIndexBpm = double.PositiveInfinity),
+                ("INVALID_HOLD_TIME_BPM", s => s.HoldTimeBpm = double.NaN),
+                ("INVALID_HOLD_TIME_BPM", s => s.HoldTimeBpm = -10.0),
+                ("INVALID_HOLD_BOUNDS", s => s.MinHoldMs = double.NaN),
+                ("INVALID_HOLD_BOUNDS", s => s.MaxHoldMs = double.NaN),
+                ("INVALID_HOLD_BOUNDS", s => { s.MinHoldMs = double.PositiveInfinity; s.MaxHoldMs = double.PositiveInfinity; }),
+                ("INVALID_KEY_COOLDOWN", s => s.MinKeyResetCooldownMs = double.NaN),
+                ("INVALID_KEY_COOLDOWN", s => s.MinKeyResetCooldownMs = -1.0),
+                ("INVALID_ACTUATOR_SWITCH", s => s.MinActuatorSwitchMs = double.NegativeInfinity),
+                ("INVALID_IDLE_RESET", s => s.FixedIdleResetMs = double.NaN),
+                ("INVALID_NEVER_ROLL_BPM", s => s.NeverRollBpm = double.PositiveInfinity),
+                ("INVALID_ALWAYS_ROLL_BPM", s => s.AlwaysRollBpm = double.NaN),
+                ("INVALID_NEVER_INDEX_BPM", s => s.NeverIndexBpm = -5.0),
+                ("INVALID_ALWAYS_INDEX_BPM", s => s.AlwaysIndexBpm = double.NaN),
+                ("INVALID_REVERSE_RELEASE_STEP", s => s.ReverseReleaseStepMs = double.NaN),
+                ("INVALID_TOGETHER_RELEASE_SPREAD", s => s.TogetherReleaseSpreadMs = double.PositiveInfinity),
+                ("INVALID_JITTER_SIGMA", s => s.JitterSigmaMs = double.NaN)
+            };
+
+            var chart = MakeSampleChart();
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var planner = new Human16KPlanner();
+
+            foreach (var (expectedCode, mutate) in cases)
+            {
+                var s = new PlannerSettings();
+                mutate(s);
+                var issues = s.ValidateConfig();
+                Assert.Contains(issues, i => i.IsError && i.Code == expectedCode);
+                Assert.True(PlannerSettings.IsFinite(s.NominalHoldMs));
+
+                var plan = planner.Plan(chart, layout, s);
+                Assert.False(plan.CanAutoExecute);
+
+                var sched = new PlaybackSchedulerCore();
+                sched.LoadPlan(plan, 0, 0.0);
+                var step0 = sched.Step(0.0, enforceAutoExecutableGate: true, actualClockSec: 0.0);
+                var step1 = sched.Step(1.0, enforceAutoExecutableGate: true, actualClockSec: 1.0);
+                Assert.DoesNotContain(step0, e => e.Status == DispatchStatus.Dispatched);
+                Assert.DoesNotContain(step1, e => e.Status == DispatchStatus.Dispatched);
+                Assert.Empty(sched.ActiveHeldKeys);
+            }
+        }
+
+        [Fact]
+        public void PlaybackSchedulerCore_RejectsNonFiniteEventTimes_NonFiniteClock_AndNonFiniteMaxLateDispatch()
+        {
+            // 1) Hand-crafted plan with NaN event timestamp MUST be rejected on LoadPlan
+            var corruptPlan = new FingeringPlan
+            {
+                ChartName = "CorruptTiming",
+                LayoutPresetId = "Jipper16K_JrpDefault",
+                PlaybackSpeed = 1.0,
+                Events = new[]
+                {
+                    new ScheduledKeyEvent { EventId = 0, ActionIndex = 0, TileIndex = 1, Kind = ScheduledKeyEventKind.KeyUp, TargetTimeSec = double.NaN, TargetTime1xSec = double.NaN, PhysicalKey = VirtualKeyCode.E, IsExecutable = true },
+                    new ScheduledKeyEvent { EventId = 1, ActionIndex = 0, TileIndex = 1, Kind = ScheduledKeyEventKind.KeyDown, TargetTimeSec = 0.0, TargetTime1xSec = 0.0, PhysicalKey = VirtualKeyCode.E, IsExecutable = true }
+                }
+            };
+            var schedCorrupt = new PlaybackSchedulerCore();
+            var badSeek = schedCorrupt.LoadPlan(corruptPlan, 0, 0.0);
+            Assert.True(badSeek.RejectedInvalidTiming);
+            Assert.False(schedCorrupt.IsActive);
+            Assert.Empty(schedCorrupt.Step(0.5, enforceAutoExecutableGate: true, actualClockSec: 0.5));
+            Assert.Empty(schedCorrupt.ActiveHeldKeys);
+
+            // 2) Valid plan + NaN / Infinity runtime clock -> releases held keys, halts without consuming upcoming events
+            var chart = MakeSampleChart();
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var validPlan = new Human16KPlanner().Plan(chart, layout, new PlannerSettings());
+            Assert.True(validPlan.CanAutoExecute);
+
+            var schedClock = new PlaybackSchedulerCore { MaxLateDispatchMs = 45.0 };
+            schedClock.LoadPlan(validPlan, 0, 0.0);
+            var at0 = schedClock.Step(0.0, enforceAutoExecutableGate: true, actualClockSec: 0.0);
+            Assert.Contains(at0, e => e.SourceEvent.Kind == ScheduledKeyEventKind.KeyDown && e.Status == DispatchStatus.Dispatched);
+            Assert.NotEmpty(schedClock.ActiveHeldKeys);
+            int idxBeforeBadClock = schedClock.NextEventIndex;
+
+            var nanOut = schedClock.Step(double.NaN, enforceAutoExecutableGate: true, actualClockSec: double.NaN);
+            Assert.False(schedClock.IsActive);
+            Assert.Empty(schedClock.ActiveHeldKeys);
+            Assert.Equal(idxBeforeBadClock, schedClock.NextEventIndex);
+            Assert.All(nanOut, e => Assert.Equal(DispatchStatus.EmergencyReleased, e.Status));
+            Assert.All(nanOut, e => Assert.True(PlannerSettings.IsFinite(e.DispatchedTimeSec)));
+
+            // 3) Non-finite MaxLateDispatchMs = NaN / Infinity -> never dispatches expired or fresh presses
+            foreach (double badLate in new[] { double.NaN, double.PositiveInfinity, -1.0 })
+            {
+                var schedLate = new PlaybackSchedulerCore { MaxLateDispatchMs = badLate };
+                schedLate.LoadPlan(validPlan, 0, 0.0);
+                var out1s = schedLate.Step(1.0, enforceAutoExecutableGate: true, actualClockSec: 1.0);
+                Assert.DoesNotContain(out1s, e => e.Status == DispatchStatus.Dispatched);
+                Assert.Empty(schedLate.ActiveHeldKeys);
+                Assert.Equal(0, schedLate.NextEventIndex);
+            }
+        }
+
+        [Fact]
+        public void PlanExporter_ToJson_EscapesAllControlCharsAndNonFiniteNumbers_AndToMarkdownSanitizesControls()
+        {
+            string trickyName = "A\"B\\C\tD\rE\nF\bG\fH\u0001I\u001FJ";
+            var tiles = new[]
+            {
+                new TileEvent { TileIndex = 1, HitTime1xSec = 0.0, TileBpm = 200 },
+                new TileEvent { TileIndex = 2, HitTime1xSec = 0.1, TileBpm = 200 }
+            };
+            var chart = new ChartTimeline
+            {
+                ChartName = trickyName,
+                BaseBpm = 200,
+                Tiles = tiles,
+                ChartFingerprint = ChartTimeline.ComputeFingerprint(tiles, 200)
+            };
+            var plan = new Human16KPlanner().Plan(chart, Key16Presets.CreateJipper16KJrpDefault(), new PlannerSettings());
+
+            string json = PlanExporter.ToJson(plan);
+            using (var doc = JsonDocument.Parse(json))
+            {
+                Assert.Equal(trickyName, doc.RootElement.GetProperty("chartName").GetString());
+                Assert.Equal(2, doc.RootElement.GetProperty("hits").GetArrayLength());
+            }
+
+            // Non-finite numbers inside a diagnostic/malformed plan still serialize as valid RFC 8259 JSON (null)
+            var nonFinitePlan = new FingeringPlan
+            {
+                ChartName = "NaN\tChart\r\n",
+                LayoutPresetId = "Preset`1|2",
+                PlaybackSpeed = double.NaN,
+                Hits = new[]
+                {
+                    new PlannedHit
+                    {
+                        ActionIndex = 0,
+                        TileIndex = 1,
+                        TargetTime1xSec = double.NaN,
+                        PressTimeSec = double.PositiveInfinity,
+                        ReleaseTimeSec = double.NegativeInfinity,
+                        AssignedHand = HandSide.Left,
+                        ResolvedActuator = ActuatorId.LeftIndex,
+                        KeyLabel = "`|",
+                        IsExecutable = false,
+                        SelectionReason = "Test\tReason\r\n"
+                    }
+                }
+            };
+            string nonFiniteJson = PlanExporter.ToJson(nonFinitePlan);
+            using (var doc = JsonDocument.Parse(nonFiniteJson))
+            {
+                Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("playbackSpeed").ValueKind);
+                var h0 = doc.RootElement.GetProperty("hits")[0];
+                Assert.Equal(JsonValueKind.Null, h0.GetProperty("target1xMs").ValueKind);
+                Assert.Equal(JsonValueKind.Null, h0.GetProperty("pressMs").ValueKind);
+                Assert.Equal(JsonValueKind.Null, h0.GetProperty("releaseMs").ValueKind);
+            }
+
+            // Markdown title & cells must stay single-line without raw CR/LF/TAB
+            string md = PlanExporter.ToMarkdown(nonFinitePlan);
+            string firstLine = md.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None)[0];
+            Assert.StartsWith("# AdofaiSimHand 16K 指法诊断表 — ", firstLine);
+            Assert.DoesNotContain("\t", firstLine);
+            Assert.DoesNotContain("\r", firstLine);
         }
     }
 }

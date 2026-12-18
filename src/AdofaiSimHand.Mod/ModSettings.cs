@@ -83,6 +83,77 @@ namespace AdofaiSimHand.Mod
         public bool EnableJipperResourcePackBridge = true;
         public bool EnableStandaloneKeyViewerBridge = true;
 
+        // Transient load/recovery warning (never serialized into settings.json)
+        [JsonIgnore]
+        public string LoadWarning { get; private set; }
+
+        public void ClearLoadWarning() => LoadWarning = null;
+
+        public static bool IsFiniteFloat(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
+
+        [JsonIgnore]
+        public bool HasConfigErrors => ValidateModSettings().Exists(i => i.IsError);
+
+        public List<ConfigValidationIssue> ValidateModSettings()
+        {
+            var issues = BuildPlannerSettings(1.0, null).ValidateConfig();
+
+            if (!Enum.IsDefined(typeof(SimHandRunMode), RunMode))
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_RUN_MODE",
+                    Message = $"RunMode ({RunMode}) 无效，已禁止自动执行。"
+                });
+            }
+            if (!PlannerSettings.IsFinite(MaxLateDispatchMs) || MaxLateDispatchMs < 0.0 || MaxLateDispatchMs > 5000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_MAX_LATE_DISPATCH",
+                    Message = $"MaxLateDispatchMs ({MaxLateDispatchMs}) 必须为有限数值且处于 [0, 5000] ms。"
+                });
+            }
+            if (PracticeMaxTotalKeys < 1 || PracticeMaxTotalKeys > 16)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_PRACTICE_KEY_CAP",
+                    Message = $"PracticeMaxTotalKeys ({PracticeMaxTotalKeys}) 必须处于 [1, 16] 范围内。"
+                });
+            }
+            if (!IsFiniteFloat(HudScale) || !IsFiniteFloat(HudOpacity) ||
+                !IsFiniteFloat(HudPosX) || !IsFiniteFloat(HudPosY) ||
+                !PlannerSettings.IsFinite(LookaheadMs) || !PlannerSettings.IsFinite(MinVisualFlashMs))
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = true,
+                    Code = "INVALID_HUD_NUMERIC",
+                    Message = $"HUD 数值配置含非有限值（HudScale={HudScale}, HudOpacity={HudOpacity}, HudPos=({HudPosX},{HudPosY}), LookaheadMs={LookaheadMs}, MinVisualFlashMs={MinVisualFlashMs}）。"
+                });
+            }
+            else if (HudScale < 0.25f || HudScale > 3.0f ||
+                     HudOpacity < 0.0f || HudOpacity > 1.0f ||
+                     HudPosX < 0.0f || HudPosX > 1.0f ||
+                     HudPosY < 0.0f || HudPosY > 1.0f ||
+                     LookaheadMs < 50.0 || LookaheadMs > 5000.0 ||
+                     MinVisualFlashMs < 0.0 || MinVisualFlashMs > 1000.0)
+            {
+                issues.Add(new ConfigValidationIssue
+                {
+                    IsError = false,
+                    Code = "WARN_HUD_RANGE",
+                    Message = "提示：部分 HUD 视觉参数超出推荐范围，渲染时已自动钳制到安全区间。"
+                });
+            }
+
+            return issues;
+        }
+
         public Key16Layout BuildActiveLayout()
         {
             var layout = Key16Presets.CreateById(PresetId);
@@ -107,7 +178,7 @@ namespace AdofaiSimHand.Mod
             {
                 StartingHand = StartingHand,
                 SpeedMode = SpeedMode,
-                PlaybackSpeed = currentPlaybackSpeed > 0.05 ? currentPlaybackSpeed : 1.0,
+                PlaybackSpeed = PlannerSettings.IsFinite(currentPlaybackSpeed) && currentPlaybackSpeed > 0.05 ? currentPlaybackSpeed : 1.0,
                 MaxIndexBpm = MaxIndexBpm,
                 FixedIdleResetMs = FixedIdleResetMs,
                 NeverRollBpm = NeverRollBpm,
@@ -195,6 +266,88 @@ namespace AdofaiSimHand.Mod
             }
         }
 
+        private static bool IsValidExistingJsonFile<T>(string path) where T : class
+        {
+            // Deliberately let IOException / UnauthorizedAccessException propagate so locked files fail saving safely!
+            string json = File.ReadAllText(path);
+            try
+            {
+                return JsonConvert.DeserializeObject<T>(json) != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void TryWriteBackupCopy(string sourceValidPath, string backupPath)
+        {
+            try
+            {
+                File.Copy(sourceValidPath, backupPath, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                Main.LogWarning($"[Storage] 写入备用备份失败 ({Path.GetFileName(backupPath)}): {ex.Message}");
+            }
+        }
+
+        private static void AtomicSavePreservingValidBackup<T>(string path, string serializedJson, string logTag) where T : class
+        {
+            string backupPath = path + ".bak";
+            string tmp = path + ".tmp";
+            try
+            {
+                File.WriteAllText(tmp, serializedJson);
+                if (File.Exists(path))
+                {
+                    bool primaryValid = IsValidExistingJsonFile<T>(path);
+                    if (primaryValid)
+                    {
+                        File.Replace(tmp, path, backupPath);
+                    }
+                    else
+                    {
+                        bool backupValid = TryDeserializeJsonFile<T>(backupPath, out _, out _);
+                        // Replace corrupt primary atomically WITHOUT overwriting valid .bak!
+                        File.Replace(tmp, path, null);
+                        if (!backupValid)
+                            TryWriteBackupCopy(path, backupPath);
+                        Main.LogWarning($"[{logTag}] 检测到原主文件 ({Path.GetFileName(path)}) 已损坏，已原子修复主文件并保留有效备份。");
+                    }
+                }
+                else
+                {
+                    File.Move(tmp, path);
+                }
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tmp)) File.Delete(tmp);
+                }
+                catch { }
+                throw;
+            }
+        }
+
+        private static ModSettings FinalizeBackupRestoredSettings(ModSettings restored, string reason)
+        {
+            if (restored.RunMode != SimHandRunMode.Off && restored.RunMode != SimHandRunMode.CoachOverlayOnly)
+            {
+                var prevMode = restored.RunMode;
+                restored.RunMode = SimHandRunMode.CoachOverlayOnly;
+                restored.LoadWarning = $"{reason}，已从备份 settings.json.bak 恢复键位与规则，并将自动模式 ({prevMode}) 安全降级为纯指法提示 (CoachOverlayOnly)。";
+            }
+            else
+            {
+                restored.LoadWarning = $"{reason}，已从有效备份 settings.json.bak 恢复配置。";
+            }
+            Main.LogWarning("[Settings] " + restored.LoadWarning);
+            return restored;
+        }
+
         public static ModSettings Load(string modDir)
         {
             string path = Path.Combine(modDir, "settings.json");
@@ -203,22 +356,33 @@ namespace AdofaiSimHand.Mod
             if (File.Exists(path))
             {
                 if (TryDeserializeJsonFile(path, out ModSettings loaded, out string primaryErr))
+                {
+                    if (!Enum.IsDefined(typeof(SimHandRunMode), loaded.RunMode))
+                    {
+                        var badMode = loaded.RunMode;
+                        loaded.RunMode = SimHandRunMode.CoachOverlayOnly;
+                        loaded.LoadWarning = $"主配置文件 settings.json 中的运行模式 ({badMode}) 无效，已安全重置为纯指法提示 (CoachOverlayOnly)。";
+                        Main.LogWarning("[Settings] " + loaded.LoadWarning);
+                    }
                     return loaded;
+                }
 
                 if (TryDeserializeJsonFile(backupPath, out ModSettings recovered, out string backupErr))
                 {
-                    Main.LogWarning($"[Settings] 主配置文件 settings.json 已损坏 ({primaryErr})，已从有效备份 settings.json.bak 恢复配置。");
-                    return recovered;
+                    return FinalizeBackupRestoredSettings(recovered, $"主配置文件 settings.json 已损坏 ({primaryErr})");
                 }
 
-                Main.LogWarning($"[Settings] 主配置文件 settings.json 已损坏 ({primaryErr}) 且无有效备份{(backupErr != null ? " (" + backupErr + ")" : "")}，已回退默认配置。");
-                return new ModSettings();
+                var fallback = new ModSettings
+                {
+                    LoadWarning = $"主配置文件 settings.json 已损坏 ({primaryErr}) 且无有效备份{(backupErr != null ? " (" + backupErr + ")" : "")}，已回退默认纯提示配置。"
+                };
+                Main.LogWarning("[Settings] " + fallback.LoadWarning);
+                return fallback;
             }
 
             if (TryDeserializeJsonFile(backupPath, out ModSettings backupOnly, out _))
             {
-                Main.LogWarning("[Settings] 未找到主配置文件 settings.json，已从 settings.json.bak 恢复配置。");
-                return backupOnly;
+                return FinalizeBackupRestoredSettings(backupOnly, "未找到主配置文件 settings.json");
             }
 
             return new ModSettings();
@@ -226,29 +390,15 @@ namespace AdofaiSimHand.Mod
 
         public void Save(string modDir)
         {
-            string tmp = null;
             try
             {
                 Directory.CreateDirectory(modDir);
                 string path = Path.Combine(modDir, "settings.json");
-                tmp = path + ".tmp";
-                File.WriteAllText(tmp, JsonConvert.SerializeObject(this, Formatting.Indented));
-                if (File.Exists(path))
-                {
-                    File.Replace(tmp, path, path + ".bak");
-                }
-                else
-                {
-                    File.Move(tmp, path);
-                }
+                string json = JsonConvert.SerializeObject(this, Formatting.Indented);
+                AtomicSavePreservingValidBackup<ModSettings>(path, json, "Settings");
             }
             catch (Exception ex)
             {
-                try
-                {
-                    if (!string.IsNullOrEmpty(tmp) && File.Exists(tmp)) File.Delete(tmp);
-                }
-                catch { }
                 Main.LogWarning("Failed to save settings: " + ex.Message);
             }
         }
@@ -325,31 +475,17 @@ namespace AdofaiSimHand.Mod
                 errorMessage = "谱面指纹为空，无法保存覆写。";
                 return false;
             }
-            string tmp = null;
             try
             {
                 string dir = Path.Combine(modDir, "Overrides");
                 Directory.CreateDirectory(dir);
                 string path = Path.Combine(dir, chartFingerprint + ".json");
-                tmp = path + ".tmp";
-                File.WriteAllText(tmp, JsonConvert.SerializeObject(rules ?? new List<TileOverrideRule>(), Formatting.Indented));
-                if (File.Exists(path))
-                {
-                    File.Replace(tmp, path, path + ".bak");
-                }
-                else
-                {
-                    File.Move(tmp, path);
-                }
+                string json = JsonConvert.SerializeObject(rules ?? new List<TileOverrideRule>(), Formatting.Indented);
+                AtomicSavePreservingValidBackup<List<TileOverrideRule>>(path, json, "Overrides");
                 return true;
             }
             catch (Exception ex)
             {
-                try
-                {
-                    if (!string.IsNullOrEmpty(tmp) && File.Exists(tmp)) File.Delete(tmp);
-                }
-                catch { }
                 errorMessage = ex.Message;
                 Main.LogWarning("Failed to save chart overrides: " + ex.Message);
                 return false;

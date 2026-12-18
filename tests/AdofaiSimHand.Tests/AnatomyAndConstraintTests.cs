@@ -866,5 +866,258 @@ namespace AdofaiSimHand.Tests
             Assert.Equal(VirtualKeyCode.E, planNoShorten.Hits[2].PhysicalKey);
             Assert.Equal(VirtualKeyCode.P, planNoShorten.Hits[3].PhysicalKey);
         }
+
+        private static void AssertValidBudgetAndLocks(FingeringPlan plan, double[] timesMs, string lockMask, int cap, double minHoldMs = 15.0, double cooldownMs = 22.0)
+        {
+            Assert.True(plan.CanAutoExecute, $"Expected feasible plan for [{string.Join(",", timesMs)}] locks={lockMask} cap={cap}");
+            Assert.Empty(plan.Diagnostics);
+            Assert.Equal(timesMs.Length, plan.Hits.Count);
+            Assert.All(plan.Hits, h => Assert.True(h.IsExecutable));
+            Assert.True(plan.Hits.Select(h => h.PhysicalKey).Distinct().Count() <= cap);
+            Assert.Equal(plan.Hits.Select(h => h.PhysicalKey).Distinct().Count(), plan.DistinctKeysUsedCount);
+
+            for (int i = 0; i < timesMs.Length; i++)
+            {
+                var h = plan.Hits[i];
+                if (lockMask[i] == 'L') Assert.Equal(HandSide.Left, h.AssignedHand);
+                else if (lockMask[i] == 'R') Assert.Equal(HandSide.Right, h.AssignedHand);
+
+                Assert.True(System.Math.Abs(h.PressTimeSec * 1000.0 - timesMs[i]) < 0.01);
+                Assert.True((h.ReleaseTimeSec - h.PressTimeSec) * 1000.0 >= minHoldMs - 0.01);
+
+                for (int j = 0; j < i; j++)
+                {
+                    if (plan.Hits[j].PhysicalKey == h.PhysicalKey)
+                        Assert.True((h.PressTimeSec - plan.Hits[j].ReleaseTimeSec) * 1000.0 >= cooldownMs - 0.01);
+                }
+            }
+        }
+
+        private static FingeringPlan PlanWithMask(double[] timesMs, string lockMask, HandSide startHand, int cap)
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var settings = new PlannerSettings { StartingHand = startHand };
+            for (int i = 0; i < lockMask.Length; i++)
+            {
+                if (lockMask[i] == 'L' || lockMask[i] == 'R')
+                {
+                    settings.TileOverrides.Add(new TileOverrideRule
+                    {
+                        StartTileIndex = i + 1,
+                        EndTileIndex = i + 1,
+                        ForceHand = lockMask[i] == 'L' ? HandSide.Left : HandSide.Right
+                    });
+                }
+            }
+            return new Human16KPlanner().Plan(
+                MakeBurstMs(timesMs),
+                layout,
+                settings,
+                new EffectiveGameRules(),
+                new KeyBudgetConfig { PracticeMaxTotalKeys = cap });
+        }
+
+        [Fact]
+        public void Round7WitnessFamilies_TwoKeyAndThreeKeyPracticeBudget_AllFeasibleAndGenuinelyInfeasibleStillBlocked()
+        {
+            // Family 2K-C: 0,200,220,240 ...L (cap=2, Right start) -> preserves StartingHand with P E P E
+            double[] t2kc = { 0, 200, 220, 240 };
+            var p2kc = PlanWithMask(t2kc, "...L", HandSide.Right, 2);
+            AssertValidBudgetAndLocks(p2kc, t2kc, "...L", 2);
+            Assert.Equal(
+                new[] { VirtualKeyCode.P, VirtualKeyCode.E, VirtualKeyCode.P, VirtualKeyCode.E },
+                p2kc.Hits.Select(h => h.PhysicalKey).ToArray());
+
+            // Family 3K: 0,10,20,38 ...L (cap=3, Right start; StartingHand is preference, Tile 4 Left lock is hard)
+            double[] t3k = { 0, 10, 20, 38 };
+            foreach (string mask in new[] { "...L", "..LL", ".R.L", "..RL", ".L.L" })
+            {
+                var p3k = PlanWithMask(t3k, mask, HandSide.Right, 3);
+                AssertValidBudgetAndLocks(p3k, t3k, mask, 3);
+            }
+
+            // Family 2K-B (including all 4 regressions from 71b5309): 0,20,40,60 & 0,40,60,80 with L..L and R..R
+            foreach (var times in new[] { new double[] { 0, 20, 40, 60 }, new double[] { 0, 40, 60, 80 } })
+            {
+                foreach (string mask in new[] { "L..L", "R..R" })
+                {
+                    foreach (var start in new[] { HandSide.Right, HandSide.Left })
+                    {
+                        var p = PlanWithMask(times, mask, start, 2);
+                        AssertValidBudgetAndLocks(p, times, mask, 2);
+                    }
+                }
+            }
+
+            // Family 2K-A: ..L., ..LR, ..LL with 0,20,40,60 and 0,20,40,140
+            foreach (var times in new[] { new double[] { 0, 20, 40, 60 }, new double[] { 0, 20, 40, 140 } })
+            {
+                foreach (string mask in new[] { "..L.", "..LR", "..LL" })
+                {
+                    var p = PlanWithMask(times, mask, HandSide.Right, 2);
+                    AssertValidBudgetAndLocks(p, times, mask, 2);
+                }
+            }
+
+            // Genuinely infeasible negative controls MUST remain blocked (CanAutoExecute == false)!
+            var infeas2k = PlanWithMask(new double[] { 0, 10, 20, 30 }, "....", HandSide.Right, 2);
+            Assert.False(infeas2k.CanAutoExecute);
+            Assert.NotEmpty(infeas2k.Diagnostics);
+
+            var infeas3k = PlanWithMask(new double[] { 0, 10, 20, 36 }, "...L", HandSide.Right, 3);
+            Assert.False(infeas3k.CanAutoExecute);
+            Assert.NotEmpty(infeas3k.Diagnostics);
+
+            var infeas1k = PlanWithMask(new double[] { 0, 20, 40, 60 }, "LR..", HandSide.Right, 1);
+            Assert.False(infeas1k.CanAutoExecute);
+            Assert.NotEmpty(infeas1k.Diagnostics);
+        }
+
+        [Fact]
+        public void ShortMandatoryHold_At2xSpeed_KeepsMonotonicTargetTime1xSecAndPreservesChartHoldEnd1xSec()
+        {
+            var layout = Key16Presets.CreateJipper16KJrpDefault();
+            var rules = new EffectiveGameRules { HoldBehavior = HoldBehaviorMode.Normal };
+
+            // Case 1: 0..20ms hold + 25ms tap at 2.0x with MinHoldMs=15ms (both LockOriginal1x and ReplanForCurrentSpeed)
+            var shortHold20 = new ChartTimeline
+            {
+                ChartName = "ShortHold20",
+                BaseBpm = 200,
+                Tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.000, IsHold = true, HoldEndTime1xSec = 0.020, TileBpm = 200 },
+                    new TileEvent { TileIndex = 2, HitTime1xSec = 0.020, TileBpm = 200 },
+                    new TileEvent { TileIndex = 3, HitTime1xSec = 0.025, TileBpm = 200 }
+                },
+                ChartFingerprint = "SH20"
+            };
+
+            foreach (var mode in new[] { SpeedPlanningMode.LockOriginal1x, SpeedPlanningMode.ReplanForCurrentSpeed })
+            {
+                var settings = new PlannerSettings
+                {
+                    SpeedMode = mode,
+                    PlaybackSpeed = 2.0,
+                    MinHoldMs = 15.0,
+                    MaxHoldMs = 90.0
+                };
+                var plan = new Human16KPlanner().Plan(shortHold20, layout, settings, rules);
+
+                Assert.True(plan.CanAutoExecute);
+                Assert.Equal(2, plan.Hits.Count);
+                Assert.True(plan.Hits[0].IsMandatoryHold);
+                Assert.Equal(0.015, plan.Hits[0].ReleaseTimeSec, 6);
+                Assert.Equal(0.030, plan.Hits[0].ReleaseTime1xSec, 6);
+                Assert.Equal(0.020, plan.Hits[0].ChartHoldEnd1xSec.Value, 6);
+                Assert.Null(plan.Hits[1].ChartHoldEnd1xSec);
+
+                double prevSec = double.NegativeInfinity;
+                double prev1x = double.NegativeInfinity;
+                foreach (var ev in plan.Events)
+                {
+                    Assert.True(ev.TargetTimeSec >= prevSec - 1e-9);
+                    Assert.True(ev.TargetTime1xSec >= prev1x - 1e-9);
+                    Assert.Equal(ev.TargetTimeSec * 2.0, ev.TargetTime1xSec, 6);
+                    if (ev.IsMandatoryHold)
+                        Assert.Equal(0.020, ev.ChartHoldEnd1xSec.Value, 6);
+                    else
+                        Assert.Null(ev.ChartHoldEnd1xSec);
+                    prevSec = ev.TargetTimeSec;
+                    prev1x = ev.TargetTime1xSec;
+                }
+            }
+
+            // Case 2: 0..60ms hold + 70ms tap at 2.0x with MinHoldMs=40ms (both modes)
+            var shortHold60 = new ChartTimeline
+            {
+                ChartName = "ShortHold60",
+                BaseBpm = 200,
+                Tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.000, IsHold = true, HoldEndTime1xSec = 0.060, TileBpm = 200 },
+                    new TileEvent { TileIndex = 2, HitTime1xSec = 0.060, TileBpm = 200 },
+                    new TileEvent { TileIndex = 3, HitTime1xSec = 0.070, TileBpm = 200 }
+                },
+                ChartFingerprint = "SH60"
+            };
+
+            foreach (var mode in new[] { SpeedPlanningMode.LockOriginal1x, SpeedPlanningMode.ReplanForCurrentSpeed })
+            {
+                var settings = new PlannerSettings
+                {
+                    SpeedMode = mode,
+                    PlaybackSpeed = 2.0,
+                    MinHoldMs = 40.0,
+                    MaxHoldMs = 90.0
+                };
+                var plan = new Human16KPlanner().Plan(shortHold60, layout, settings, rules);
+
+                Assert.True(plan.CanAutoExecute);
+                Assert.Equal(0.040, plan.Hits[0].ReleaseTimeSec, 6);
+                Assert.Equal(0.080, plan.Hits[0].ReleaseTime1xSec, 6);
+                Assert.Equal(0.060, plan.Hits[0].ChartHoldEnd1xSec.Value, 6);
+
+                double prev1x = double.NegativeInfinity;
+                foreach (var ev in plan.Events)
+                {
+                    Assert.True(ev.TargetTime1xSec >= prev1x - 1e-9);
+                    Assert.Equal(ev.TargetTimeSec * 2.0, ev.TargetTime1xSec, 6);
+                    prev1x = ev.TargetTime1xSec;
+                }
+            }
+
+            // Case 3: LockOriginal1x 1.0x clamping (0..10ms hold with MinHoldMs=15ms) must NOT leak into 0.5x projection!
+            var ultraShortHold = new ChartTimeline
+            {
+                ChartName = "UltraShortHold10",
+                BaseBpm = 200,
+                Tiles = new[]
+                {
+                    new TileEvent { TileIndex = 1, HitTime1xSec = 0.000, IsHold = true, HoldEndTime1xSec = 0.010, TileBpm = 200 },
+                    new TileEvent { TileIndex = 2, HitTime1xSec = 0.010, TileBpm = 200 }
+                },
+                ChartFingerprint = "USH10"
+            };
+            var sharedPlanner = new Human16KPlanner();
+            var p1x = sharedPlanner.Plan(ultraShortHold, layout, new PlannerSettings { SpeedMode = SpeedPlanningMode.LockOriginal1x, PlaybackSpeed = 1.0, MinHoldMs = 15.0 }, rules);
+            var pHalf = sharedPlanner.Plan(ultraShortHold, layout, new PlannerSettings { SpeedMode = SpeedPlanningMode.LockOriginal1x, PlaybackSpeed = 0.5, MinHoldMs = 15.0 }, rules);
+
+            Assert.Equal(0.015, p1x.Hits[0].ReleaseTimeSec, 6);
+            Assert.Equal(0.015, p1x.Hits[0].ReleaseTime1xSec, 6);
+            Assert.Equal(0.010, p1x.Hits[0].ChartHoldEnd1xSec.Value, 6);
+            // At 0.5x, chart hold tail 0.010 / 0.5 = 0.020s (> 0.015s MinHold), NOT 0.015 / 0.5 = 0.030s!
+            Assert.Equal(0.020, pHalf.Hits[0].ReleaseTimeSec, 6);
+            Assert.Equal(0.010, pHalf.Hits[0].ReleaseTime1xSec, 6);
+            Assert.Equal(0.010, pHalf.Hits[0].ChartHoldEnd1xSec.Value, 6);
+
+            // Case 4: ReplanForCurrentSpeed at 0.5x with shortened ordinary key has zero +0.005 inflation on ReleaseTime1xSec
+            var tightHalfChart = MakeBurstMs(new double[] { 0, 8 }); // at 0.5x => 0ms and 16ms real; 1-key cap forces Tile 1 shortened to 8ms real (= 4ms 1x < 5ms!)
+            var pShortenedHalf = new Human16KPlanner().Plan(
+                tightHalfChart,
+                layout,
+                new PlannerSettings
+                {
+                    SpeedMode = SpeedPlanningMode.ReplanForCurrentSpeed,
+                    PlaybackSpeed = 0.5,
+                    MinHoldMs = 8.0,
+                    MinKeyResetCooldownMs = 8.0,
+                    MinActuatorSwitchMs = 8.0,
+                    AllowHoldShorteningForFeasibility = true
+                },
+                rules,
+                new KeyBudgetConfig { PracticeMaxTotalKeys = 1 });
+
+            Assert.True(pShortenedHalf.CanAutoExecute);
+            Assert.Equal(0.008, pShortenedHalf.Hits[0].ReleaseTimeSec, 6);
+            Assert.Equal(0.004, pShortenedHalf.Hits[0].ReleaseTime1xSec, 6); // 4ms, NOT 5ms!
+            double prevHalf1x = double.NegativeInfinity;
+            foreach (var ev in pShortenedHalf.Events)
+            {
+                Assert.True(ev.TargetTime1xSec >= prevHalf1x - 1e-9);
+                Assert.Equal(ev.TargetTimeSec * 0.5, ev.TargetTime1xSec, 6);
+                prevHalf1x = ev.TargetTime1xSec;
+            }
+        }
     }
 }

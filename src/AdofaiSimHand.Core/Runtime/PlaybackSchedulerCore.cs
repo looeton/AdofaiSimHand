@@ -45,6 +45,8 @@ namespace AdofaiSimHand.Core.Runtime
         public int NextEventIndex { get; init; }
         public bool CheckpointInsideActiveHold { get; init; }
         public int ActiveHoldTileIndex { get; init; } = -1;
+        public bool RejectedInvalidTiming { get; init; }
+        public string RejectionReason { get; init; }
         public IReadOnlyList<DispatchedKeyEvent> EmergencyReleases { get; init; } = Array.Empty<DispatchedKeyEvent>();
     }
 
@@ -121,7 +123,10 @@ namespace AdofaiSimHand.Core.Runtime
 
         public SeekResult SeekToTile(int startTileIndex, double? startClockSec = null)
         {
-            var emergency = InvalidateAndReleaseAll(startClockSec ?? (_lastClockSec is double d && !double.IsNaN(d) ? d : 0.0));
+            double releaseClock = (startClockSec.HasValue && PlannerSettings.IsFinite(startClockSec.Value))
+                ? startClockSec.Value
+                : GetSafeFallbackClockSec();
+            var emergency = InvalidateAndReleaseAll(releaseClock);
             _telemetryLog.Clear();
             _telemetryRevision++;
             _skippedOrBlockedActions.Clear();
@@ -130,7 +135,7 @@ namespace AdofaiSimHand.Core.Runtime
             _duplicateActionDowns = 0;
             _outOfOrderEvents = 0;
 
-            if (_plan == null || _plan.Events.Count == 0)
+            if (startClockSec.HasValue && !PlannerSettings.IsFinite(startClockSec.Value))
             {
                 _nextEventIndex = 0;
                 _isActive = false;
@@ -139,6 +144,36 @@ namespace AdofaiSimHand.Core.Runtime
                     GenerationId = _generationId,
                     StartTileIndex = startTileIndex,
                     NextEventIndex = 0,
+                    RejectedInvalidTiming = true,
+                    RejectionReason = "Non-finite startClockSec",
+                    EmergencyReleases = emergency
+                };
+            }
+
+            if (_plan == null || _plan.Events == null || _plan.Events.Count == 0)
+            {
+                _nextEventIndex = 0;
+                _isActive = false;
+                return new SeekResult
+                {
+                    GenerationId = _generationId,
+                    StartTileIndex = startTileIndex,
+                    NextEventIndex = 0,
+                    EmergencyReleases = emergency
+                };
+            }
+
+            if (!HasOnlyFiniteTimings(_plan, out string timingRejectReason))
+            {
+                _nextEventIndex = 0;
+                _isActive = false;
+                return new SeekResult
+                {
+                    GenerationId = _generationId,
+                    StartTileIndex = startTileIndex,
+                    NextEventIndex = 0,
+                    RejectedInvalidTiming = true,
+                    RejectionReason = timingRejectReason,
                     EmergencyReleases = emergency
                 };
             }
@@ -188,6 +223,9 @@ namespace AdofaiSimHand.Core.Runtime
 
         public IReadOnlyList<DispatchedKeyEvent> InvalidateAndReleaseAll(double currentClockSec)
         {
+            double safeClock = PlannerSettings.IsFinite(currentClockSec)
+                ? currentClockSec
+                : GetSafeFallbackClockSec();
             _generationId++;
             _telemetryRevision++;
             _isActive = false;
@@ -208,8 +246,8 @@ namespace AdofaiSimHand.Core.Runtime
                     ChordGroupId = downEv.ChordGroupId,
                     TabubId = downEv.TabubId,
                     Kind = ScheduledKeyEventKind.KeyUp,
-                    TargetTimeSec = currentClockSec,
-                    TargetTime1xSec = downEv.TargetTime1xSec,
+                    TargetTimeSec = safeClock,
+                    TargetTime1xSec = PlannerSettings.IsFinite(downEv.TargetTime1xSec) ? downEv.TargetTime1xSec : safeClock,
                     Hand = downEv.Hand,
                     SlotIndex = downEv.SlotIndex,
                     PhysicalKey = downEv.PhysicalKey,
@@ -222,8 +260,8 @@ namespace AdofaiSimHand.Core.Runtime
                     GenerationId = _generationId,
                     SourceEvent = synthUp,
                     Status = DispatchStatus.EmergencyReleased,
-                    PlannedTimeSec = currentClockSec,
-                    DispatchedTimeSec = currentClockSec,
+                    PlannedTimeSec = safeClock,
+                    DispatchedTimeSec = safeClock,
                     GameJudgedTimeSec = null
                 });
             }
@@ -245,7 +283,28 @@ namespace AdofaiSimHand.Core.Runtime
             if (!_isActive || _plan == null)
                 return Array.Empty<DispatchedKeyEvent>();
 
+            // Reject non-finite runtime clocks immediately: halt advancement WITHOUT consuming upcoming events
+            // and emergency-release any currently held keys.
+            if (!PlannerSettings.IsFinite(currentTimeSec) ||
+                (actualClockSec.HasValue && !PlannerSettings.IsFinite(actualClockSec.Value)))
+            {
+                return InvalidateAndReleaseAll(GetSafeFallbackClockSec());
+            }
+
+            // Fail-closed if scheduler guardrail parameters are non-finite or negative.
+            if (!PlannerSettings.IsFinite(MaxLateDispatchMs) || MaxLateDispatchMs < 0.0 ||
+                !PlannerSettings.IsFinite(RewindDetectionEpsilonSec) || RewindDetectionEpsilonSec < 0.0)
+            {
+                return InvalidateAndReleaseAll(actualClockSec ?? currentTimeSec);
+            }
+
             double observedClock = actualClockSec ?? currentTimeSec;
+
+            // Block auto-execution when the loaded plan carries any configuration error (e.g. NaN/out-of-range settings).
+            if (enforceAutoExecutableGate && HasConfigErrors(_plan))
+            {
+                return InvalidateAndReleaseAll(observedClock);
+            }
 
             // Detect backward clock jump (pause rewind / scrub / restart) -> invalidate stale queue!
             if (!double.IsNaN(_lastClockSec) && currentTimeSec < _lastClockSec - RewindDetectionEpsilonSec)
@@ -419,6 +478,15 @@ namespace AdofaiSimHand.Core.Runtime
 
         public bool RecordGameJudgmentObservation(int actionIndex, double? trueGameJudgedTimeSec, double? callbackObservedTimeSec)
         {
+            double? safeJudged = (trueGameJudgedTimeSec.HasValue && PlannerSettings.IsFinite(trueGameJudgedTimeSec.Value))
+                ? trueGameJudgedTimeSec
+                : (double?)null;
+            double? safeCallback = (callbackObservedTimeSec.HasValue && PlannerSettings.IsFinite(callbackObservedTimeSec.Value))
+                ? callbackObservedTimeSec
+                : (double?)null;
+            if (!safeJudged.HasValue && !safeCallback.HasValue)
+                return false;
+
             for (int i = _telemetryLog.Count - 1; i >= 0; i--)
             {
                 var item = _telemetryLog[i];
@@ -428,8 +496,8 @@ namespace AdofaiSimHand.Core.Runtime
                 {
                     if (!item.GameJudgedTimeSec.HasValue && !item.CallbackObservedTimeSec.HasValue)
                     {
-                        item.CallbackObservedTimeSec = callbackObservedTimeSec;
-                        item.GameJudgedTimeSec = trueGameJudgedTimeSec;
+                        item.CallbackObservedTimeSec = safeCallback;
+                        item.GameJudgedTimeSec = safeJudged;
                         _telemetryRevision++;
                         return true;
                     }
@@ -499,7 +567,8 @@ namespace AdofaiSimHand.Core.Runtime
 
         public IReadOnlyList<PlannedHit> GetUpcomingHits(double currentTimeSec, double lookaheadSec, int maxCount = 12)
         {
-            if (_plan == null || _plan.Hits.Count == 0)
+            if (_plan == null || _plan.Hits.Count == 0 || maxCount <= 0 ||
+                !PlannerSettings.IsFinite(currentTimeSec) || !PlannerSettings.IsFinite(lookaheadSec))
                 return Array.Empty<PlannedHit>();
 
             var result = new List<PlannedHit>(maxCount);
@@ -522,7 +591,8 @@ namespace AdofaiSimHand.Core.Runtime
         /// </summary>
         public TabubFocusWindow GetCurrentAndNextTabub(double currentTimeSec, double denseWindowSec = 0.25, int denseHitThreshold = 6)
         {
-            if (_plan == null || _plan.Hits.Count == 0)
+            if (_plan == null || _plan.Hits.Count == 0 ||
+                !PlannerSettings.IsFinite(currentTimeSec) || !PlannerSettings.IsFinite(denseWindowSec))
                 return new TabubFocusWindow();
 
             double minStart = currentTimeSec - 0.025;
@@ -591,13 +661,68 @@ namespace AdofaiSimHand.Core.Runtime
             return ans;
         }
 
+        private double GetSafeFallbackClockSec()
+            => PlannerSettings.IsFinite(_lastClockSec) ? _lastClockSec : 0.0;
+
+        private static bool HasConfigErrors(FingeringPlan plan)
+        {
+            if (plan == null || plan.ConfigIssues == null) return false;
+            for (int i = 0; i < plan.ConfigIssues.Count; i++)
+            {
+                if (plan.ConfigIssues[i] != null && plan.ConfigIssues[i].IsError)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool HasOnlyFiniteTimings(FingeringPlan plan, out string reason)
+        {
+            reason = null;
+            if (!PlannerSettings.IsFinite(plan.PlaybackSpeed))
+            {
+                reason = "Non-finite plan PlaybackSpeed";
+                return false;
+            }
+            if (plan.Events != null)
+            {
+                for (int i = 0; i < plan.Events.Count; i++)
+                {
+                    var ev = plan.Events[i];
+                    if (ev == null ||
+                        !PlannerSettings.IsFinite(ev.TargetTimeSec) ||
+                        !PlannerSettings.IsFinite(ev.TargetTime1xSec))
+                    {
+                        reason = $"Non-finite event timestamp at index {i}";
+                        return false;
+                    }
+                }
+            }
+            if (plan.Hits != null)
+            {
+                for (int i = 0; i < plan.Hits.Count; i++)
+                {
+                    var h = plan.Hits[i];
+                    if (h == null ||
+                        !PlannerSettings.IsFinite(h.TargetTime1xSec) ||
+                        !PlannerSettings.IsFinite(h.PressTimeSec) ||
+                        !PlannerSettings.IsFinite(h.ReleaseTime1xSec) ||
+                        !PlannerSettings.IsFinite(h.ReleaseTimeSec))
+                    {
+                        reason = $"Non-finite hit timestamp at index {i}";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         private double FindTileStartTimeSec(int tileIndex)
         {
             if (_plan == null) return 0.0;
             foreach (var h in _plan.Hits)
             {
                 if (h.TileIndex >= tileIndex)
-                    return h.PressTimeSec;
+                    return PlannerSettings.IsFinite(h.PressTimeSec) ? h.PressTimeSec : 0.0;
             }
             return 0.0;
         }
